@@ -1,0 +1,62 @@
+<?php
+/**
+ * Main plugin class.
+ *
+ * @package WCABE_G2
+ */
+
+namespace WCABE_G2;
+
+defined( 'ABSPATH' ) || exit;
+
+class Main {
+
+	/** @var Main|null */
+	private static $instance = null;
+
+	public static function instance(): Main {
+		if ( null === self::$instance ) {
+			self::$instance = new self();
+		}
+		return self::$instance;
+	}
+
+	private function __construct() {
+		$this->init_hooks();
+	}
+
+	private function init_hooks(): void {
+		$admin = new Admin();
+		add_action( 'admin_menu', [ $admin, 'register_menu' ] );
+		add_action( 'rest_api_init', [ $this, 'register_rest_routes' ] );
+
+		// Attribute columns — Free feature, always active.
+		new Handlers\Attribute_Handler();
+		new Handlers\Attribute_Save_Handler();
+
+		// Image cleanup on product delete — Free feature, controlled by plugin setting.
+		new Handlers\Image_Cleanup_Handler();
+
+		// Debug tracing — appends server metrics to REST responses when enabled.
+		new Handlers\Debug_Trace_Handler();
+	}
+
+	public function register_rest_routes(): void {
+		$controllers = [
+			new REST\Products_Controller(),
+			new REST\Variations_Controller(),
+			new REST\Filters_Controller(),
+			new REST\Views_Controller(),
+			new REST\Export_Controller(),
+			new REST\Operations_Controller(),
+			new REST\Settings_Controller(),
+			new REST\User_Settings_Controller(),
+		];
+
+		$controllers = apply_filters( 'wcabe_g2_rest_controllers', $controllers );
+
+		foreach ( $controllers as $controller ) {
+			$controller->register_routes();
+		}
+	}
+}

@@ -1,0 +1,18 @@
+{
+  "assets/fonts/PlusJakartaSans-Variable.woff2": {
+    "file": "assets/PlusJakartaSans-Variable-BRvGyiPC.woff2",
+    "src": "assets/fonts/PlusJakartaSans-Variable.woff2"
+  },
+  "assets/src/main.tsx": {
+    "file": "assets/main-CPlqEen8.js",
+    "name": "main",
+    "src": "assets/src/main.tsx",
+    "isEntry": true,
+    "css": [
+      "assets/main-DuaYQxSj.css"
+    ],
+    "assets": [
+      "assets/PlusJakartaSans-Variable-BRvGyiPC.woff2"
+    ]
+  }
+}

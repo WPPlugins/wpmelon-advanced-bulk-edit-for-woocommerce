@@ -1,0 +1,104 @@
+<?php
+/**
+ * REST controller for plugin-level settings.
+ *
+ * @package WCABE_G2
+ */
+
+namespace WCABE_G2\REST;
+
+use WCABE_G2\Helpers\Permission_Helper;
+
+defined( 'ABSPATH' ) || exit;
+
+class Settings_Controller extends \WP_REST_Controller {
+
+	protected $namespace = 'wcabe/g2';
+	protected $rest_base = 'settings';
+
+	/**
+	 * Setting definitions: key => [ type, default ].
+	 */
+	private const SETTINGS = [
+		'delete_product_images' => [
+			'type'    => 'boolean',
+			'default' => false,
+		],
+		'debug_tracing' => [
+			'type'    => 'boolean',
+			'default' => false,
+		],
+	];
+
+	private const OPTION_KEY = 'wcabe_g2_settings';
+
+	public function register_routes(): void {
+		register_rest_route( $this->namespace, '/' . $this->rest_base, [
+			[
+				'methods'             => \WP_REST_Server::READABLE,
+				'callback'            => [ $this, 'get_settings' ],
+				'permission_callback' => [ Permission_Helper::class, 'rest_permission_check' ],
+			],
+			[
+				'methods'             => \WP_REST_Server::CREATABLE,
+				'callback'            => [ $this, 'update_settings' ],
+				'permission_callback' => [ Permission_Helper::class, 'rest_permission_check' ],
+			],
+		] );
+	}
+
+	public function get_settings( \WP_REST_Request $request ): \WP_REST_Response {
+		return rest_ensure_response( self::get_all() );
+	}
+
+	public function update_settings( \WP_REST_Request $request ): \WP_REST_Response {
+		$current = self::get_all();
+		$body    = $request->get_json_params();
+
+		foreach ( self::SETTINGS as $key => $schema ) {
+			if ( ! array_key_exists( $key, $body ) ) {
+				continue;
+			}
+
+			$value = $body[ $key ];
+
+			if ( 'boolean' === $schema['type'] ) {
+				$current[ $key ] = (bool) $value;
+			}
+		}
+
+		update_option( self::OPTION_KEY, $current, false );
+
+		return rest_ensure_response( $current );
+	}
+
+	/**
+	 * Read all settings with defaults applied.
+	 *
+	 * @return array<string, mixed>
+	 */
+	public static function get_all(): array {
+		$stored = get_option( self::OPTION_KEY, [] );
+		if ( ! is_array( $stored ) ) {
+			$stored = [];
+		}
+
+		$result = [];
+		foreach ( self::SETTINGS as $key => $schema ) {
+			$result[ $key ] = array_key_exists( $key, $stored ) ? $stored[ $key ] : $schema['default'];
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Get a single setting value.
+	 *
+	 * @param string $key Setting key.
+	 * @return mixed Setting value (with default fallback).
+	 */
+	public static function get( string $key ) {
+		$all = self::get_all();
+		return $all[ $key ] ?? null;
+	}
+}
