@@ -22,6 +22,39 @@ class Admin {
 		);
 	}
 
+	/**
+	 * Add a shortcut to the Bulk Edit page in the WordPress admin bar.
+	 *
+	 * Gated by the per-user `showAdminBarShortcut` setting (default on) and the
+	 * `manage_woocommerce` capability. Fires in both admin and front-end contexts
+	 * wherever the admin bar renders for a capable user.
+	 *
+	 * @param \WP_Admin_Bar $admin_bar The admin bar instance.
+	 */
+	public function add_admin_bar_link( \WP_Admin_Bar $admin_bar ): void {
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			return;
+		}
+
+		$settings = REST\User_Settings_Controller::get_all();
+		if ( empty( $settings['showAdminBarShortcut'] ) ) {
+			return;
+		}
+
+		$admin_bar->add_node(
+			[
+				'id'    => 'wcabe-g2-shortcut',
+				'title' => '<span class="ab-icon dashicons dashicons-edit" aria-hidden="true"></span><span class="ab-label">'
+					. esc_html__( 'Bulk Edit Products', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+					. '</span>',
+				'href'  => admin_url( 'admin.php?page=wcabe-g2' ),
+				'meta'  => [
+					'title' => __( 'WPMelon Advanced Bulk Edit for WooCommerce', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				],
+			]
+		);
+	}
+
 	public function render_page(): void {
 		// Settings tab — Pro license page (pure PHP, no React assets).
 		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- read-only routing check on a query string parameter; no form data is processed and no state is mutated based on this value.
@@ -50,10 +83,34 @@ class Admin {
 			'weightUnit'        => get_option( 'woocommerce_weight_unit', 'kg' ),
 			'dimensionUnit'     => get_option( 'woocommerce_dimension_unit', 'cm' ),
 			'isPro'             => defined( 'WCABE_G2_PRO' ) && WCABE_G2_PRO,
+			'cogsEnabled'       => Helpers\Product_Helper::is_cogs_enabled(),
+			// URL protocols the server will accept for the Product URL field.
+			// Localized rather than hardcoded client-side because
+			// wp_allowed_protocols() is filterable — a site that adds a scheme must
+			// not have the client reject it before the request reaches the
+			// authoritative server-side check.
+			'allowedProtocols'  => array_values( wp_allowed_protocols() ),
 			'operationsLimit'   => REST\Operations_Controller::OPERATIONS_LIMIT,
+			// Server-authoritative page-size ceiling. The client clamps every page
+			// size (picker, custom input, view apply, dirty baselines) to this, so a
+			// site that LOWERS wcabe_g2_max_per_page never shows a size the products
+			// route would silently reduce.
+			'maxPageSize'       => Helpers\Page_Size_Helper::get_max(),
+			// Variable-capable type slugs ('variable' + registered WC_Product_Variable
+			// subclasses, e.g. 'variable-subscription') so the frontend's expand /
+			// "Varies" / variation gates match the backend's (#137).
+			'variableProductTypes' => Services\Product_Service::get_variable_product_types(),
 			'attributesSchema'  => Services\Attribute_Service::get_attribute_schema(),
+			// Shipping classes as [ slug, name ]. Localized rather than fetched
+			// because the grid cell editor, the bulk-edit field and the paste
+			// resolver all need the vocabulary synchronously, before any request
+			// resolves. The filter panel's copy arrives via GET /filters.
+			'shippingClasses'   => Helpers\Product_Helper::get_shipping_class_terms(),
 			'pluginSettings'    => REST\Settings_Controller::get_all(),
 			'userSettings'      => REST\User_Settings_Controller::get_all(),
+			// Sync cursor (transport, not a setting) so the client seeds its _rev counter
+			// above the last persisted value — see get_stored_rev()/store/ui.ts (review #4).
+			'userSettingsRev'   => REST\User_Settings_Controller::get_stored_rev(),
 		];
 
 		$config = apply_filters( 'wcabe_g2_js_config', $config );
@@ -110,7 +167,7 @@ class Admin {
 		wp_enqueue_script(
 			'wcabe-g2-admin',
 			$dist_url . $entry['file'],
-			[ 'wp-element', 'wp-i18n' ],
+			[ 'wp-element', 'wp-i18n', 'wp-api-fetch' ],
 			WCABE_G2_VERSION,
 			true
 		);

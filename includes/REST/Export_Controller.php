@@ -10,7 +10,9 @@ namespace WCABE_G2\REST;
 use WCABE_G2\Helpers\Permission_Helper;
 use WCABE_G2\Helpers\Product_Helper;
 use WCABE_G2\Services\Export_Service;
+use WCABE_G2\Services\Filter_Service;
 use WCABE_G2\Services\Product_Service;
+use WCABE_G2\Services\View_Service;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -40,11 +42,14 @@ class Export_Controller extends \WP_REST_Controller {
 						'type'              => 'array',
 						'default'           => [],
 						'items'             => [ 'type' => 'integer' ],
+						// NOT absint: absint( -7 ) is 7, which would export an unrelated
+						// product. Normalising here keeps the route consistent with the
+						// service contract (positive ints, deduped, first occurrence wins).
 						'sanitize_callback' => function ( $value ) {
 							if ( ! is_array( $value ) ) {
 								return [];
 							}
-							return array_filter( array_map( 'absint', $value ) );
+							return Product_Helper::normalize_product_ids( $value );
 						},
 					],
 					'include_variations' => [
@@ -58,13 +63,46 @@ class Export_Controller extends \WP_REST_Controller {
 						'type'              => 'string',
 						'sanitize_callback' => 'sanitize_text_field',
 					],
+					'search_name_mode'   => [
+						'description'       => __( 'Title match mode: all (every word, default), any (any word), or phrase (exact phrase).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'default'           => 'all',
+						'enum'              => Product_Service::TITLE_SEARCH_MODES,
+						'sanitize_callback' => 'sanitize_text_field',
+					],
 					'search_sku'         => [
-						'description'       => __( 'Search by SKU. Comma-separated for exact match.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						/* translators: %d: maximum number of comma-separated SKU values. */
+						'description'       => sprintf( __( 'Search by SKU. Comma-separate multiple values to match any of them under the selected mode (capped at %d values).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), Product_Service::SKU_SEARCH_MAX_TOKENS ),
 						'type'              => 'string',
 						'sanitize_callback' => 'sanitize_text_field',
 					],
+					'search_sku_mode'    => [
+						'description'       => __( 'SKU match mode: contains, is_exactly, not_contains, starts_with, or ends_with. Comma-separated values match any of them (none of them for not_contains). Omit or send an empty string for the legacy behaviour: comma-separated = exact, single value = partial.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'default'           => '',
+						'enum'              => array_merge( [ '' ], Product_Service::SKU_SEARCH_MODES ),
+						'sanitize_callback' => 'sanitize_text_field',
+					],
+					'product_url_operator' => [
+						'description'       => __( 'Product URL filter operator.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'default'           => 'contains',
+						'enum'              => Product_Service::PRODUCT_URL_OPERATORS,
+						'sanitize_callback' => 'sanitize_text_field',
+					],
+					'product_url_value'  => [
+						'description'       => __( 'Product URL filter value (substring).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						// NOT sanitize_text_field: it strips percent-encoded octets.
+						'sanitize_callback' => [ View_Service::class, 'sanitize_url_filter_value' ],
+					],
 					'category'           => [
 						'description'       => __( 'Comma-separated category IDs.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_text_field',
+					],
+					'tag'                => [
+						'description'       => __( 'Comma-separated tag term IDs.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'type'              => 'string',
 						'sanitize_callback' => 'sanitize_text_field',
 					],
@@ -83,6 +121,16 @@ class Export_Controller extends \WP_REST_Controller {
 						'type'              => 'string',
 						'sanitize_callback' => 'sanitize_text_field',
 					],
+					'shipping_class'     => [
+						// No sanitize_callback: sanitize_text_field() strips percent-encoded
+						// octets, which is exactly how WP stores non-ASCII term slugs
+						// (sanitize_title() -> utf8_uri_encode()). That would silently
+						// reduce e.g. a Cyrillic class's slug to '', match-noning every
+						// export for it. Filter_Service::apply_shipping_class_param() is
+						// the real sanitizer — sanitize_title() per comma-separated token.
+						'description' => __( 'Comma-separated shipping class slugs.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'        => 'string',
+					],
 					'price_min'          => [
 						'description'       => __( 'Minimum price.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'type'              => 'string',
@@ -100,6 +148,44 @@ class Export_Controller extends \WP_REST_Controller {
 					],
 					'stock_qty_max'      => [
 						'description'       => __( 'Maximum stock quantity filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_text_field',
+					],
+					'menu_order_min'     => [
+						'description'       => __( 'Minimum menu order filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_text_field',
+						'validate_callback' => function ( $value ) {
+							if ( '' === $value ) {
+								return true;
+							}
+							return preg_match( '/^-?\d+$/', (string) $value ) ? true : new \WP_Error(
+								'rest_invalid_param',
+								__( 'Menu order must be a whole number.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+							);
+						},
+					],
+					'menu_order_max'     => [
+						'description'       => __( 'Maximum menu order filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_text_field',
+						'validate_callback' => function ( $value ) {
+							if ( '' === $value ) {
+								return true;
+							}
+							return preg_match( '/^-?\d+$/', (string) $value ) ? true : new \WP_Error(
+								'rest_invalid_param',
+								__( 'Menu order must be a whole number.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+							);
+						},
+					],
+					'cogs_min'           => [
+						'description'       => __( 'Minimum Cost of Goods filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_text_field',
+					],
+					'cogs_max'           => [
+						'description'       => __( 'Maximum Cost of Goods filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'type'              => 'string',
 						'sanitize_callback' => 'sanitize_text_field',
 					],
@@ -133,6 +219,42 @@ class Export_Controller extends \WP_REST_Controller {
 					],
 					'date_modified_before' => [
 						'description'       => __( 'Filter products modified on or before this date (YYYY-MM-DD).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_text_field',
+						'validate_callback' => [ $this, 'validate_date_param' ],
+					],
+					'sale_start_after' => [
+						'description'       => __( 'Filter products whose sale starts on or after this date (YYYY-MM-DD).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_text_field',
+						'validate_callback' => [ $this, 'validate_date_param' ],
+					],
+					'sale_start_before' => [
+						'description'       => __( 'Filter products whose sale starts on or before this date (YYYY-MM-DD).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_text_field',
+						'validate_callback' => [ $this, 'validate_date_param' ],
+					],
+					'sale_end_after' => [
+						'description'       => __( 'Filter products whose sale ends on or after this date (YYYY-MM-DD).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_text_field',
+						'validate_callback' => [ $this, 'validate_date_param' ],
+					],
+					'sale_end_before' => [
+						'description'       => __( 'Filter products whose sale ends on or before this date (YYYY-MM-DD).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_text_field',
+						'validate_callback' => [ $this, 'validate_date_param' ],
+					],
+					'image_date_after' => [
+						'description'       => __( 'Filter products whose featured image was uploaded on or after this date (YYYY-MM-DD).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_text_field',
+						'validate_callback' => [ $this, 'validate_date_param' ],
+					],
+					'image_date_before' => [
+						'description'       => __( 'Filter products whose featured image was uploaded on or before this date (YYYY-MM-DD).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'type'              => 'string',
 						'sanitize_callback' => 'sanitize_text_field',
 						'validate_callback' => [ $this, 'validate_date_param' ],
@@ -182,57 +304,54 @@ class Export_Controller extends \WP_REST_Controller {
 	/**
 	 * Export products as CSV.
 	 *
-	 * On success: outputs CSV directly via echo and terminates with wp_die().
+	 * On success: streams the CSV and terminates with exit() — NOT wp_die(). That is why
+	 * this method itself has no test coverage: rest_do_request() from PHPUnit would kill
+	 * the process. Everything except the header/stream/exit tail lives in
+	 * build_csv_stream(), which IS testable; keep new logic there (or in the service)
+	 * rather than here.
 	 * On error: returns WP_REST_Response with JSON error body.
+	 *
+	 * Note the one thing this method cannot guarantee: once fpassthru() has started,
+	 * a failure mid-transfer can no longer be converted into a JSON error. The
+	 * fail-loud writes in Export_Service ensure the buffer is COMPLETE before any
+	 * header is sent, which is the strongest guarantee available short of buffering
+	 * to a real temp file and sending Content-Length.
+	 *
+	 * Catches \Throwable, not just \RuntimeException: build_csv_stream() also runs
+	 * third-party format filters (Pro's ACF reads, for one), and a bug there must
+	 * still surface as a JSON error the frontend can render — not an uncaught fatal
+	 * that WP's REST fatal handler turns into a bodyless/HTML 500 with no message,
+	 * which is the exact failure mode #177 is about. The original error is logged
+	 * so the underlying bug stays visible to whoever reads the PHP error log.
 	 *
 	 * @param \WP_REST_Request $request
 	 * @return \WP_REST_Response|void
 	 */
 	public function export( \WP_REST_Request $request ) {
-		$columns            = $request->get_param( 'columns' );
-		$product_ids        = $request->get_param( 'product_ids' );
-		$include_variations = (bool) $request->get_param( 'include_variations' );
+		$this->raise_resource_limits();
 
-		$products = [];
+		try {
+			$stream = $this->build_csv_stream( $request );
+		} catch ( \Throwable $e ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- no logging abstraction exists in this codebase (grepped); this is the standard PHP fallback so the underlying cause isn't lost once it's converted to a generic JSON message below.
+			error_log( sprintf( 'WCABE G2 export failed: %s', $e->getMessage() ) );
 
-		if ( ! empty( $product_ids ) ) {
-			// Export specific products by ID.
-			foreach ( $product_ids as $id ) {
-				$wc_product = wc_get_product( $id );
-				if ( ! $wc_product ) {
-					continue;
-				}
-
-				if ( $wc_product->is_type( 'variation' ) ) {
-					$products[] = Product_Helper::format_variation( $wc_product );
-				} else {
-					$products[] = Product_Helper::format_product( $wc_product );
-				}
-
-				if ( count( $products ) >= self::MAX_EXPORT_ROWS ) {
-					break;
-				}
-			}
-		} else {
-			// Export all filtered products, paginating through.
-			$filters = $this->extract_filters( $request );
-			$service = new Product_Service();
-			$page    = 1;
-
-			do {
-				$result     = $service->get_products( $page, 100, $include_variations, $filters );
-				$products   = array_merge( $products, $result['products'] );
-				$has_more   = $page < $result['total_pages'];
-				$page++;
-
-				if ( count( $products ) >= self::MAX_EXPORT_ROWS ) {
-					$products = array_slice( $products, 0, self::MAX_EXPORT_ROWS );
-					break;
-				}
-			} while ( $has_more );
+			return new \WP_REST_Response(
+				[
+					'code'    => 'export_failed',
+					'message' => __( 'Export failed while generating the CSV file.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				],
+				500
+			);
 		}
 
-		if ( empty( $products ) ) {
+		$handle = $stream['handle'];
+		$count  = $stream['count'];
+
+		if ( 0 === $count ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- closing the in-memory php://temp stream from build_csv_stream().
+			fclose( $handle );
+
 			return new \WP_REST_Response(
 				[
 					'code'    => 'no_products',
@@ -242,14 +361,20 @@ class Export_Controller extends \WP_REST_Controller {
 			);
 		}
 
-		$units = [
-			'weight_unit'    => $request->get_param( 'weight_unit' ),
-			'dimension_unit' => $request->get_param( 'dimension_unit' ),
-		];
+		// Checked BEFORE any header is sent — this is the last point at which a
+		// failure can still become a JSON error rather than a truncated 200.
+		if ( ! rewind( $handle ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- closing the in-memory php://temp stream from build_csv_stream().
+			fclose( $handle );
 
-		$export_service = new Export_Service();
-		$csv            = $export_service->generate_csv( $products, $columns, true, $units );
-		$count          = count( $products );
+			return new \WP_REST_Response(
+				[
+					'code'    => 'export_failed',
+					'message' => __( 'Export failed while generating the CSV file.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				],
+				500
+			);
+		}
 
 		header( 'Content-Type: text/csv; charset=UTF-8' );
 		header( 'Content-Disposition: attachment; filename="wcabe-export.csv"' );
@@ -259,32 +384,154 @@ class Export_Controller extends \WP_REST_Controller {
 		}
 		header( 'Cache-Control: no-cache, no-store, must-revalidate' );
 
-		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- $csv is a CSV-format response body produced by fputcsv() with proper RFC 4180 quoting; Content-Type is text/csv (set above), so HTML escaping is incorrect and would corrupt the output.
-		echo $csv;
+		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- streams a CSV-format response body produced by fputcsv() with proper RFC 4180 quoting; Content-Type is text/csv (set above), so HTML escaping is incorrect and would corrupt the output.
+		fpassthru( $handle );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- closing the in-memory php://temp stream from build_csv_stream().
+		fclose( $handle );
 		exit;
+	}
+
+	/**
+	 * Raise the request's memory and time limits before building the CSV.
+	 *
+	 * Belt and braces. Note wp_raise_memory_limit() only raises as far as
+	 * WP_MAX_MEMORY_LIMIT (256M by default), so on a host already at 256M it is a
+	 * no-op — the memory fix that actually matters is the streaming collection in
+	 * Product_Service, not this call. wc_set_time_limit(300) — not 0 — because this
+	 * is a synchronous web request and should not run unbounded.
+	 *
+	 * TEST SEAM: a fatal-failure test proxy overrides this to a no-op, so exercising
+	 * the failure path doesn't call set_time_limit()/ini_set() on the shared
+	 * PHPUnit process for every run.
+	 */
+	protected function raise_resource_limits(): void {
+		wp_raise_memory_limit( 'admin' );
+		wc_set_time_limit( 300 );
+	}
+
+	/**
+	 * Build the CSV into a temporary stream.
+	 *
+	 * TEST SEAM: this is export() minus the headers/stream/exit tail, so PHPUnit can
+	 * drive the whole collection → CSV bridge through a proxy subclass.
+	 *
+	 * The stream is php://temp (spills to disk past 2MB) rather than php://output:
+	 * an error must still be able to return JSON, and a mid-loop failure must never
+	 * emit a truncated 200 CSV.
+	 *
+	 * @param \WP_REST_Request $request
+	 * @return array{handle: resource, count: int} Caller owns the handle and must fclose() it.
+	 * @throws \RuntimeException When the stream cannot be opened or written.
+	 */
+	protected function build_csv_stream( \WP_REST_Request $request ): array {
+		$columns            = $request->get_param( 'columns' );
+		$product_ids        = $request->get_param( 'product_ids' );
+		$include_variations = (bool) $request->get_param( 'include_variations' );
+
+		$units = [
+			'weight_unit'    => $request->get_param( 'weight_unit' ),
+			'dimension_unit' => $request->get_param( 'dimension_unit' ),
+		];
+
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- php://temp is an in-memory PHP stream (disk-backed past 2MB), not a filesystem operation; WP_Filesystem does not apply.
+		$handle = fopen( 'php://temp', 'r+' );
+
+		if ( false === $handle ) {
+			throw new \RuntimeException( 'Unable to open a temporary stream for CSV export.' );
+		}
+
+		try {
+			$export_service = new Export_Service();
+
+			// begin_csv() once, write_rows() per chunk, all on the SAME instance — that
+			// instance holds the resolved Pro column map every row write reads.
+			$resolved = $export_service->begin_csv( $handle, $columns, true, $units );
+
+			$sink = static function ( array $rows ) use ( $export_service, $handle, $resolved ): void {
+				$export_service->write_rows( $handle, $rows, $resolved );
+			};
+
+			$service = new Product_Service();
+
+			$count = ! empty( $product_ids )
+				? $service->stream_products_by_ids( (array) $product_ids, self::MAX_EXPORT_ROWS, $sink )
+				: $service->stream_products(
+					$this->extract_filters( $request ),
+					$include_variations,
+					self::MAX_EXPORT_ROWS,
+					$sink
+				);
+		} catch ( \Throwable $e ) {
+			// Catch solely to release the handle — the caller never receives it, so
+			// nothing else could close it. Rethrown unchanged.
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- closing the in-memory php://temp stream opened above.
+			fclose( $handle );
+			throw $e;
+		}
+
+		return [
+			'handle' => $handle,
+			'count'  => $count,
+		];
 	}
 
 	/**
 	 * Extract filter parameters from the request.
 	 *
+	 * Protected rather than private as a TEST SEAM: export() itself ends in
+	 * exit(), so it cannot run under PHPUnit — a test subclass exposes this
+	 * method instead, which is what keeps the filter→CSV bridge covered.
+	 *
 	 * @param \WP_REST_Request $request
 	 * @return array
 	 */
-	private function extract_filters( \WP_REST_Request $request ): array {
+	protected function extract_filters( \WP_REST_Request $request ): array {
 		$filters = [];
 
 		$search_name = $request->get_param( 'search_name' );
 		if ( ! empty( $search_name ) ) {
 			$filters['search_name'] = sanitize_text_field( $search_name );
 		}
-		$search_sku = $request->get_param( 'search_sku' );
-		if ( ! empty( $search_sku ) ) {
-			$filters['search_sku'] = sanitize_text_field( $search_sku );
+		$search_name_mode = $request->get_param( 'search_name_mode' );
+		if ( in_array( $search_name_mode, Product_Service::TITLE_SEARCH_MODES, true ) ) {
+			$filters['search_name_mode'] = $search_name_mode;
+		}
+		// Strict '' test, not empty(): "0" is a valid SKU.
+		$search_sku = sanitize_text_field( (string) $request->get_param( 'search_sku' ) );
+		if ( '' !== $search_sku ) {
+			$filters['search_sku'] = $search_sku;
+		}
+		$search_sku_mode = $request->get_param( 'search_sku_mode' );
+		if ( in_array( $search_sku_mode, Product_Service::SKU_SEARCH_MODES, true ) ) {
+			$filters['search_sku_mode'] = $search_sku_mode;
 		}
 
+		// Product URL filter. Deliberately NOT gated on a non-empty value — the
+		// is_empty / is_not_empty operators are effective with none.
+		// Mirrors Products_Controller::get_items(); keep the two in step.
+		$product_url_operator = $request->get_param( 'product_url_operator' ) ?: 'contains';
+		$product_url_value    = View_Service::sanitize_url_filter_value( $request->get_param( 'product_url_value' ) ?? '' );
+		if ( Product_Service::product_url_filter_is_effective( $product_url_operator, $product_url_value ) ) {
+			$filters['product_url_operator'] = $product_url_operator;
+			$filters['product_url_value']    = $product_url_value;
+		}
+
+		// Term-ID filters. A param that is PRESENT but parses to zero valid IDs must match
+		// NOTHING (the [0] sentinel — no term has ID 0), not drop the filter: an export
+		// that silently widens back to the whole catalog is the worse failure. The presence
+		// test is deliberately `'' !==` rather than `! empty()` — empty('0') is true, so the
+		// single most likely corrupt value would otherwise slip through as "no filter".
+		// Mirrors Products_Controller::get_items(); keep the two in step.
 		$category = $request->get_param( 'category' );
-		if ( ! empty( $category ) ) {
-			$filters['category'] = array_filter( array_map( 'absint', explode( ',', $category ) ) );
+		if ( null !== $category && '' !== $category ) {
+			$category_ids        = array_filter( array_map( 'absint', explode( ',', $category ) ) );
+			$filters['category'] = empty( $category_ids ) ? [ 0 ] : $category_ids;
+		}
+
+		$tag = $request->get_param( 'tag' );
+		if ( null !== $tag && '' !== $tag ) {
+			$tag_ids        = array_filter( array_map( 'absint', explode( ',', $tag ) ) );
+			$filters['tag'] = empty( $tag_ids ) ? [ 0 ] : $tag_ids;
 		}
 
 		$type = $request->get_param( 'type' );
@@ -302,6 +549,11 @@ class Export_Controller extends \WP_REST_Controller {
 			$filters['stock_status'] = array_filter( array_map( 'sanitize_text_field', explode( ',', $stock_status ) ) );
 		}
 
+		$filters = Filter_Service::apply_shipping_class_param(
+			$request->get_param( 'shipping_class' ),
+			$filters
+		);
+
 		$price_min = $request->get_param( 'price_min' );
 		if ( null !== $price_min && '' !== $price_min ) {
 			$filters['price_min'] = sanitize_text_field( $price_min );
@@ -310,6 +562,20 @@ class Export_Controller extends \WP_REST_Controller {
 		$price_max = $request->get_param( 'price_max' );
 		if ( null !== $price_max && '' !== $price_max ) {
 			$filters['price_max'] = sanitize_text_field( $price_max );
+		}
+
+		// Cost of Goods range — gated so a stale param can't trigger the COGS query
+		// path when the feature is off (matches Products_Controller).
+		if ( Product_Helper::is_cogs_enabled() ) {
+			$cogs_min = $request->get_param( 'cogs_min' );
+			if ( null !== $cogs_min && '' !== $cogs_min ) {
+				$filters['cogs_min'] = sanitize_text_field( $cogs_min );
+			}
+
+			$cogs_max = $request->get_param( 'cogs_max' );
+			if ( null !== $cogs_max && '' !== $cogs_max ) {
+				$filters['cogs_max'] = sanitize_text_field( $cogs_max );
+			}
 		}
 
 		$stock_qty_min = $request->get_param( 'stock_qty_min' );
@@ -322,6 +588,16 @@ class Export_Controller extends \WP_REST_Controller {
 			$filters['stock_qty_max'] = sanitize_text_field( $stock_qty_max );
 		}
 
+		$menu_order_min = $request->get_param( 'menu_order_min' );
+		if ( null !== $menu_order_min && '' !== $menu_order_min ) {
+			$filters['menu_order_min'] = sanitize_text_field( $menu_order_min );
+		}
+
+		$menu_order_max = $request->get_param( 'menu_order_max' );
+		if ( null !== $menu_order_max && '' !== $menu_order_max ) {
+			$filters['menu_order_max'] = sanitize_text_field( $menu_order_max );
+		}
+
 		$manage_stock = $request->get_param( 'manage_stock' );
 		if ( ! empty( $manage_stock ) ) {
 			$filters['manage_stock'] = array_filter( array_map( 'sanitize_text_field', explode( ',', $manage_stock ) ) );
@@ -332,7 +608,18 @@ class Export_Controller extends \WP_REST_Controller {
 			$filters['backorders'] = array_filter( array_map( 'sanitize_text_field', explode( ',', $backorders ) ) );
 		}
 
-		$date_params = [ 'date_created_after', 'date_created_before', 'date_modified_after', 'date_modified_before' ];
+		$date_params = [
+			'date_created_after',
+			'date_created_before',
+			'date_modified_after',
+			'date_modified_before',
+			'sale_start_after',
+			'sale_start_before',
+			'sale_end_after',
+			'sale_end_before',
+			'image_date_after',
+			'image_date_before',
+		];
 		foreach ( $date_params as $param ) {
 			$val = $request->get_param( $param );
 			if ( ! empty( $val ) ) {

@@ -7,6 +7,7 @@
 
 namespace WCABE_G2\REST;
 
+use WCABE_G2\Helpers\Page_Size_Helper;
 use WCABE_G2\Helpers\Permission_Helper;
 use WCABE_G2\Services\View_Service;
 
@@ -37,6 +38,16 @@ class Views_Controller extends \WP_REST_Controller {
 				__( 'View name must be 100 characters or fewer.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
 			);
 		}
+		// Validate the SANITIZED value too — WP core runs validate_callback on the
+		// raw param before sanitize_callback, so a raw value like '<b></b>' passes
+		// the non-empty check above but sanitizes to '' and would otherwise persist
+		// a blank-named view.
+		if ( '' === trim( sanitize_text_field( $trimmed ) ) ) {
+			return new \WP_Error(
+				'rest_invalid_param',
+				__( 'View name cannot be empty.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+			);
+		}
 		return true;
 	}
 
@@ -65,6 +76,14 @@ class Views_Controller extends \WP_REST_Controller {
 					'column_state' => [
 						'required' => true,
 						'type'     => 'array',
+					],
+					// No minimum/maximum/validate_callback: a malformed page_size
+					// must not fail the whole view save. clamp() bounds any input,
+					// including non-scalars, without erroring.
+					'page_size' => [
+						'required'          => false,
+						'type'              => 'integer',
+						'sanitize_callback' => [ Page_Size_Helper::class, 'clamp' ],
 					],
 					'is_default' => [
 						'required' => false,
@@ -98,6 +117,11 @@ class Views_Controller extends \WP_REST_Controller {
 					'column_state' => [
 						'required' => false,
 						'type'     => 'array',
+					],
+					'page_size' => [
+						'required'          => false,
+						'type'              => 'integer',
+						'sanitize_callback' => [ Page_Size_Helper::class, 'clamp' ],
 					],
 					'is_default' => [
 						'required' => false,
@@ -143,6 +167,7 @@ class Views_Controller extends \WP_REST_Controller {
 			'name'         => $request->get_param( 'name' ),
 			'filters'      => $request->get_param( 'filters' ),
 			'column_state' => $request->get_param( 'column_state' ),
+			'page_size'    => $request->get_param( 'page_size' ),
 			'is_default'   => $request->get_param( 'is_default' ),
 		];
 
@@ -179,6 +204,9 @@ class Views_Controller extends \WP_REST_Controller {
 		}
 		if ( null !== $request->get_param( 'column_state' ) ) {
 			$data['column_state'] = $request->get_param( 'column_state' );
+		}
+		if ( null !== $request->get_param( 'page_size' ) ) {
+			$data['page_size'] = $request->get_param( 'page_size' );
 		}
 		if ( null !== $request->get_param( 'is_default' ) ) {
 			$data['is_default'] = $request->get_param( 'is_default' );

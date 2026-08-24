@@ -12,19 +12,179 @@ defined( 'ABSPATH' ) || exit;
 class Product_Helper {
 
 	/**
+	 * Request-level cache of the shipping class term list.
+	 *
+	 * @var array|null
+	 */
+	private static $shipping_classes_cache = null;
+
+	/**
+	 * Every shipping class on the site, as [ 'slug' => ..., 'name' => ... ].
+	 *
+	 * Sorted by name, empty classes included — this is a picker list, not a
+	 * report. No 'count': WooCommerce registers product_shipping_class for
+	 * variations as well as products, so a term whose only users are variations
+	 * carries count > 0 while the (deliberately parent-level) shipping class
+	 * filter returns nothing for it. Shipping a number that contradicts the
+	 * filter is worse than shipping no number.
+	 *
+	 * @return array<int, array{slug: string, name: string}>
+	 */
+	public static function get_shipping_class_terms(): array {
+		self::register_shipping_class_hooks();
+
+		if ( null !== self::$shipping_classes_cache ) {
+			return self::$shipping_classes_cache;
+		}
+
+		$terms = get_terms( [
+			'taxonomy'   => 'product_shipping_class',
+			'hide_empty' => false,
+			'orderby'    => 'name',
+		] );
+
+		if ( is_wp_error( $terms ) || empty( $terms ) ) {
+			self::$shipping_classes_cache = [];
+			return [];
+		}
+
+		$result = [];
+		foreach ( $terms as $term ) {
+			$result[] = [
+				'slug' => $term->slug,
+				'name' => wp_specialchars_decode( $term->name ),
+			];
+		}
+
+		self::$shipping_classes_cache = $result;
+		return $result;
+	}
+
+	/**
+	 * A product's OWN shipping class slug, or '' when it has none.
+	 *
+	 * 'edit' context is load-bearing, and get_shipping_class() must never be
+	 * substituted here. That getter resolves through get_shipping_class_id() in
+	 * default (view) context, and WC_Product_Variation::get_shipping_class_id()
+	 * falls back to the PARENT's class in view context. A variation that
+	 * inherits would then display the parent's class as though it were its own,
+	 * the user would "change" a value that was never set, and the diff engine
+	 * would compare against a value the variation does not store. '' here means
+	 * exactly "this row stores no class of its own" — rendered as "Same as
+	 * parent" on variations and "No shipping class" on parents.
+	 *
+	 * @param \WC_Product $product
+	 * @return string Term slug, or '' when unset (or the term has been deleted).
+	 */
+	public static function get_shipping_class_slug( \WC_Product $product ): string {
+		$term_id = (int) $product->get_shipping_class_id( 'edit' );
+		if ( $term_id <= 0 ) {
+			return '';
+		}
+
+		$term = get_term( $term_id, 'product_shipping_class' );
+		if ( ! $term || is_wp_error( $term ) ) {
+			return '';
+		}
+
+		return (string) $term->slug;
+	}
+
+	/**
+	 * Clear the request-level shipping class cache.
+	 *
+	 * Also the callback registered on the term CRUD hooks below, so the cache
+	 * self-invalidates whenever a shipping class is created, renamed, or
+	 * deleted — a request that lists classes, creates one, then lists again
+	 * (or a test suite that creates a term as a fixture) sees it immediately,
+	 * with no manual clear to remember. Still exposed publicly for tests that
+	 * insert terms directly via wp_insert_term() outside any of those hooks'
+	 * normal request lifecycle (e.g. across PHPUnit test classes sharing one
+	 * process, where fixtures roll back but this static would otherwise not).
+	 */
+	public static function clear_shipping_class_cache(): void {
+		self::$shipping_classes_cache = null;
+	}
+
+	/**
+	 * Wire up cache invalidation on shipping-class term CRUD.
+	 *
+	 * Called unconditionally on every get_shipping_class_terms() rather than
+	 * behind an "already registered" flag: WP_UnitTestCase snapshots $wp_filter
+	 * before the first test and restores that snapshot after EVERY test's
+	 * tearDown, silently stripping any add_action() call made mid-test. A
+	 * once-only static flag would go stale the moment that happens — it would
+	 * report "registered" while the underlying hook was actually gone. Calling
+	 * add_action() every time is cheap and safe: WP_Hook computes the same
+	 * identity string for this array callback on every call, so re-adding it
+	 * overwrites the same slot rather than creating a duplicate.
+	 */
+	private static function register_shipping_class_hooks(): void {
+		add_action( 'create_product_shipping_class', [ self::class, 'clear_shipping_class_cache' ] );
+		add_action( 'edited_product_shipping_class', [ self::class, 'clear_shipping_class_cache' ] );
+		add_action( 'delete_product_shipping_class', [ self::class, 'clear_shipping_class_cache' ] );
+	}
+
+	/**
+	 * Whether WooCommerce's Cost of Goods Sold feature is enabled.
+	 *
+	 * Intentionally NOT memoized: the underlying option already lives in WP's
+	 * alloptions cache, so repeated calls are cheap, and a static cache would
+	 * go stale when the option is toggled within a single request (e.g. tests).
+	 * Callers must gate WC's get_cogs_value()/set_cogs_value() on this — those
+	 * methods emit wc_doing_it_wrong() when the feature is disabled.
+	 *
+	 * @return bool
+	 */
+	public static function is_cogs_enabled(): bool {
+		return class_exists( '\Automattic\WooCommerce\Utilities\FeaturesUtil' )
+			&& \Automattic\WooCommerce\Utilities\FeaturesUtil::feature_is_enabled( 'cost_of_goods_sold' );
+	}
+
+	/**
+	 * Upload date of an image attachment, or '' when there is no usable image.
+	 *
+	 * The single source of truth for the "Image uploaded" value: the grid/CSV
+	 * cell, the per-variation filter predicate, and the SQL filter must all agree
+	 * on which _thumbnail_id values count. A stale ID (deleted attachment) or one
+	 * pointing at a non-attachment post yields '' here, mirroring the query's
+	 * post_type = 'attachment' join gate.
+	 *
+	 * @param int $image_id Attachment ID from _thumbnail_id.
+	 * @return string 'Y-m-d H:i:s' in site time, or '' when unusable.
+	 */
+	public static function get_image_upload_date( int $image_id ): string {
+		if ( $image_id <= 0 || 'attachment' !== get_post_type( $image_id ) ) {
+			return '';
+		}
+
+		// 'raw' context — the SQL filter compares the raw post_date column, and
+		// display context would run the post_date filter, breaking that parity.
+		return (string) get_post_field( 'post_date', $image_id, 'raw' );
+	}
+
+	/**
 	 * Format a WC_Product into a flat array for the grid.
 	 *
 	 * @param \WC_Product $product
+	 * @param array|null  $ref_map Pre-resolved upsell/cross-sell descriptors from
+	 *                             build_product_ref_map(). Every multi-item caller MUST
+	 *                             pass one — omitting it resolves this product's refs on
+	 *                             its own, which inside a loop is an N+1. Null is for the
+	 *                             genuine singleton (Operations_Service::create_product).
 	 * @return array
 	 */
-	public static function format_product( \WC_Product $product ): array {
+	public static function format_product( \WC_Product $product, ?array $ref_map = null ): array {
 		$image_id = $product->get_image_id();
 		$thumbnail_url = $image_id
 			? wp_get_attachment_image_url( $image_id, 'thumbnail' )
 			: '';
 
+		// instanceof, not is_type('variable'): third-party variable subclasses
+		// (variable-subscription, …) carry countable variations too (#137). The
+		// count doubles as the frontend's expand/interleave signal.
 		$variation_count = 0;
-		if ( $product->is_type( 'variable' ) ) {
+		if ( $product instanceof \WC_Product_Variable ) {
 			$variation_count = count( $product->get_children() );
 		}
 
@@ -36,15 +196,22 @@ class Product_Helper {
 		// Tags.
 		$tags = self::resolve_term_names( $product->get_tag_ids(), 'product_tag' );
 
-		// Sale dates — not on variable parents.
+		// Sale dates — not on variable parents (incl. variable subclasses).
 		$date_on_sale_from = '';
 		$date_on_sale_to   = '';
-		if ( ! $product->is_type( 'variable' ) ) {
+		if ( ! $product instanceof \WC_Product_Variable ) {
 			$from = $product->get_date_on_sale_from();
 			$to   = $product->get_date_on_sale_to();
 			$date_on_sale_from = $from ? $from->date( 'Y-m-d' ) : '';
 			$date_on_sale_to   = $to ? $to->date( 'Y-m-d' ) : '';
 		}
+
+		// Publish date (post_date) and last-modified (post_modified). Present on
+		// every product post regardless of type. Full date-time (Y-m-d H:i:s) in
+		// site timezone, matching WooCommerce's native date_created/date_modified
+		// (a WC_DateTime backed by the post_date DATETIME column).
+		$created  = $product->get_date_created();
+		$modified = $product->get_date_modified();
 
 		$gallery_ids  = $product->get_gallery_image_ids();
 		$gallery_urls = [];
@@ -53,6 +220,16 @@ class Product_Helper {
 				$url           = wp_get_attachment_image_url( (int) $gid, 'thumbnail' );
 				$gallery_urls[] = $url ?: '';
 			}
+		}
+
+		// Linked products. 'edit' context — the view getters run through
+		// woocommerce_product_get_upsell_ids, and the grid writes this value straight
+		// back, so a third-party projection would overwrite the stored list.
+		$upsell_ids     = array_map( 'intval', $product->get_upsell_ids( 'edit' ) );
+		$cross_sell_ids = array_map( 'intval', $product->get_cross_sell_ids( 'edit' ) );
+
+		if ( null === $ref_map ) {
+			$ref_map = self::resolve_product_ref_ids( array_merge( $upsell_ids, $cross_sell_ids ) );
 		}
 
 		$data = [
@@ -76,6 +253,11 @@ class Product_Helper {
 			'variation_count'        => $variation_count,
 			'categories'             => $categories,
 			'tags'                   => $tags,
+			// Linked products (WooCommerce upsells / cross-sells). Ordered — WC renders
+			// them in stored order — so never rebuild these from a set. Parent-only:
+			// deliberately omitted from format_variation().
+			'upsell_ids'             => self::project_product_refs( $upsell_ids, $ref_map ),
+			'cross_sell_ids'         => self::project_product_refs( $cross_sell_ids, $ref_map ),
 			'description'            => $product->get_description(),
 			'short_description'      => $product->get_short_description(),
 			'weight'                 => $product->get_weight(),
@@ -88,6 +270,45 @@ class Product_Helper {
 			'virtual'                => $product->get_virtual(),
 			'downloadable'           => $product->get_downloadable(),
 			'backorders'             => $product->get_backorders(),
+			// Cost of Goods (WooCommerce native COGS). Getter only when the
+			// feature is on — it emits wc_doing_it_wrong() otherwise. Key is
+			// always present (null when off) so the TS type stays non-optional.
+			'cogs_value'             => self::is_cogs_enabled() ? $product->get_cogs_value() : null,
+			// Publish date (post_date) and last-modified (post_modified), full date-time
+			// (Y-m-d H:i:s, site timezone). Editable "Published on" + read-only
+			// "Modified on". Parent products only — deliberately omitted from
+			// format_variation() (blank on variation rows).
+			'date_created'           => $created ? $created->date( 'Y-m-d H:i:s' ) : '',
+			'date_modified'          => $modified ? $modified->date( 'Y-m-d H:i:s' ) : '',
+			// Featured image upload date (the attachment's post_date). Read-only
+			// display + export + the "Image uploaded" filter. '' when the product
+			// has no image, or _thumbnail_id is stale / not an attachment.
+			// 'edit' context deliberately, unlike $image_id above: the SQL filter
+			// reads raw _thumbnail_id, so a plugin hooking
+			// woocommerce_product_get_image_id (placeholder images, multilingual
+			// media mapping) must not make this date diverge from what the filter
+			// matches. thumbnail_url stays view-context — it renders whatever WC
+			// would display.
+			'image_date'             => self::get_image_upload_date( (int) $product->get_image_id( 'edit' ) ),
+			// Menu order (native wp_posts.menu_order). Signed integer, default 0.
+			'menu_order'             => (int) $product->get_menu_order(),
+			// Button text (External/Affiliate products' add-to-cart button label).
+			// The getter only exists on WC_Product_External; every other type
+			// emits '' so the key is always present (VariesRenderer shows a dash).
+			'button_text'            => $product instanceof \WC_Product_External ? $product->get_button_text() : '',
+			// Product URL (External/Affiliate products' destination link). Like
+			// button_text, the getter only exists on WC_Product_External; every
+			// other type emits '' so the key is always present.
+			// 'edit' context deliberately: view context runs third-party
+			// woocommerce_product_get_product_url filters, and the SQL filter
+			// matches the raw stored _product_url meta — a filtered display value
+			// would make the editable grid value diverge from what the filter
+			// finds. (WC's getter wraps esc_url_raw() in both contexts.)
+			'product_url'            => $product instanceof \WC_Product_External ? $product->get_product_url( 'edit' ) : '',
+			// Shipping class slug ('' = none). Slug rather than term ID because
+			// WooCommerce's own shipping_class query var matches on slug, so the
+			// grid, the filter, the save payload and the CSV all speak one format.
+			'shipping_class'         => self::get_shipping_class_slug( $product ),
 		];
 
 		return apply_filters( 'wcabe_g2_format_product', $data, $product );
@@ -96,11 +317,15 @@ class Product_Helper {
 	/**
 	 * Resolve term IDs to [ id, name ] arrays via a single get_terms query.
 	 *
+	 * Public so Pro's history reader can reuse the same resolution (including
+	 * the empty-include and hide_empty=false guards) for its term-name display
+	 * metadata.
+	 *
 	 * @param int[]  $term_ids
 	 * @param string $taxonomy
 	 * @return array Array of [ 'id' => int, 'name' => string ].
 	 */
-	private static function resolve_term_names( array $term_ids, string $taxonomy ): array {
+	public static function resolve_term_names( array $term_ids, string $taxonomy ): array {
 		if ( empty( $term_ids ) ) {
 			return [];
 		}
@@ -125,6 +350,295 @@ class Product_Helper {
 	}
 
 	/**
+	 * Human-readable display name for a variation ("Parent – Blue, Large").
+	 *
+	 * WC stores just the parent title in post_title for variations, so we append
+	 * attribute values ourselves. If a custom title has been set on the variation
+	 * that differs from the parent, respect it.
+	 *
+	 * Deliberately NOT WC's get_formatted_name(): that returns HTML (it embeds a
+	 * "#<id>" and a <span class="description"> block), which must never reach a
+	 * JSON response. Shared by format_variation() and resolve_product_ref_ids()
+	 * so a variation reads the same everywhere it is named.
+	 *
+	 * @param \WC_Product_Variation $variation
+	 * @return string Plain text, not HTML. Not yet specialchars-decoded.
+	 */
+	public static function variation_display_name( \WC_Product_Variation $variation ): string {
+		$parent_title    = get_the_title( $variation->get_parent_id() );
+		$variation_title = $variation->get_title();
+
+		if ( '' !== $variation_title && $variation_title !== $parent_title ) {
+			return $variation_title;
+		}
+
+		$attrs = $variation->get_attributes();
+		ksort( $attrs );
+		$term_names = [];
+		foreach ( $attrs as $taxonomy => $slug ) {
+			if ( '' === $slug ) {
+				continue; // Skip "Any" attributes.
+			}
+			$term = get_term_by( 'slug', $slug, $taxonomy );
+			if ( $term && ! is_wp_error( $term ) ) {
+				$term_names[] = $term->name;
+			} else {
+				$term_names[] = $slug;
+			}
+		}
+
+		$name = $parent_title;
+		if ( ! empty( $term_names ) ) {
+			$name .= ' – ' . implode( ', ', $term_names );
+		}
+
+		return $name;
+	}
+
+	/**
+	 * Normalise a list of product/variation IDs: positive ints only, deduped
+	 * (FIRST occurrence wins), caller order preserved, optionally clamped.
+	 *
+	 * intval + "> 0", NOT absint: absint( -7 ) is 7, which would silently read the
+	 * wrong product. The REST layer sanitises through this for the same reason.
+	 *
+	 * $limit clamps AFTER normalisation, deliberately. Clamping the raw input first
+	 * would let duplicates or junk in the leading entries eat the budget —
+	 * [5,5,5,7,9] with a limit of 3 must yield [5,7,9], not [5].
+	 *
+	 * @param int[]    $ids
+	 * @param int|null $limit Optional cap, applied to the normalised list.
+	 * @return int[]
+	 */
+	public static function normalize_product_ids( array $ids, ?int $limit = null ): array {
+		$ids = array_values( array_unique( array_filter( array_map( 'intval', $ids ), static fn( $id ) => $id > 0 ) ) );
+
+		if ( null !== $limit ) {
+			$ids = array_slice( $ids, 0, max( 0, $limit ) );
+		}
+
+		return $ids;
+	}
+
+	/**
+	 * Drop WordPress's in-process object cache, if the active backend supports it.
+	 *
+	 * Long export loops prime post/meta/term caches on every page and nothing ever
+	 * evicts them, so the runtime cache becomes the dominant memory consumer once
+	 * row accumulation is gone. Each page re-primes what it needs, so dropping the
+	 * in-process layer between chunks is safe — it costs a few re-priming queries
+	 * per chunk and bounds memory in exchange.
+	 *
+	 * Three-tier guard. wp_cache_flush_runtime() exists as a compat shim from WP 6.0,
+	 * but it emits _doing_it_wrong() and returns false when the active object-cache
+	 * drop-in doesn't support it — and wp_cache_supports() itself only exists from
+	 * WP 6.1. So: ask wp_cache_supports() when it is available; on 6.0 call the
+	 * function only for the core default cache, which does support it; otherwise
+	 * skip. This is an optimisation, never worth a _doing_it_wrong() notice.
+	 */
+	public static function flush_runtime_cache(): void {
+		if ( function_exists( 'wp_cache_supports' ) ) {
+			if ( wp_cache_supports( 'flush_runtime' ) ) {
+				wp_cache_flush_runtime();
+			}
+			return;
+		}
+
+		if ( function_exists( 'wp_cache_flush_runtime' ) && ! wp_using_ext_object_cache() ) {
+			wp_cache_flush_runtime();
+		}
+	}
+
+	/**
+	 * Normalise a list of product/variation IDs and prime every cache a read of them needs.
+	 *
+	 * Two primes, not one. The first covers the ids themselves (posts + meta for _sku + terms
+	 * for product_type). The second covers the PARENTS of any variation in the list: a
+	 * variation is named from its parent's title, so without this each variation's
+	 * get_the_title( parent ) is an individual query.
+	 *
+	 * Normalisation (positive-int filter, dedupe, clamp-after-dedupe) is delegated to
+	 * normalize_product_ids() — see that method for why absint is wrong here and why
+	 * $limit is applied last.
+	 *
+	 * @param int[]    $ids
+	 * @param int|null $limit Optional cap, applied to the normalised list.
+	 * @return int[] The normalised, deduped, positive ids, in first-occurrence order.
+	 */
+	public static function prime_product_caches( array $ids, ?int $limit = null ): array {
+		$ids = self::normalize_product_ids( $ids, $limit );
+
+		if ( empty( $ids ) ) {
+			return [];
+		}
+
+		_prime_post_caches( $ids, true, true );
+
+		$parent_ids = [];
+		foreach ( $ids as $id ) {
+			$post = get_post( $id );
+			if ( $post && 'product_variation' === $post->post_type && $post->post_parent ) {
+				$parent_ids[] = (int) $post->post_parent;
+			}
+		}
+
+		$parent_ids = array_values( array_diff( array_unique( $parent_ids ), $ids ) );
+		if ( ! empty( $parent_ids ) ) {
+			_prime_post_caches( $parent_ids, true, true );
+		}
+
+		return $ids;
+	}
+
+	/**
+	 * Resolve a flat list of product IDs into upsell/cross-sell ref descriptors.
+	 *
+	 * Deliberately does NOT construct a WC_Product per ID. wc_get_product() runs the
+	 * full data-store read — and for variable parents that means get_children(), a DB
+	 * query each. Measured on a 100-row page: wc_get_product()-per-ref costs ~227
+	 * queries; reading the primed post cache instead costs 0 for product refs. Only
+	 * variation refs fall back to wc_get_product(), because naming them needs their
+	 * attribute terms; that cost saturates (WP's term cache amortizes a store's small
+	 * attribute vocabulary), so it is bounded by vocabulary, not by ref count.
+	 *
+	 * post_type is checked explicitly: the write path stores any positive ID without an
+	 * existence check (dead refs are preserved by design — see Product_Service::
+	 * normalize_product_refs), so a list can legitimately hold a page or post ID from a
+	 * bad import or a paste. Without this gate get_post() would return a valid WP_Post
+	 * and we would render that page as a simple product.
+	 *
+	 * @param int[] $ids
+	 * @return array<int, array> Map of id => [ id, name, sku, type, status, missing ].
+	 */
+	public static function resolve_product_ref_ids( array $ids ): array {
+		$ids = self::prime_product_caches( $ids );
+
+		if ( empty( $ids ) ) {
+			return [];
+		}
+
+		$map = [];
+
+		foreach ( $ids as $id ) {
+			$post = get_post( $id );
+
+			if ( ! $post || ! in_array( $post->post_type, [ 'product', 'product_variation' ], true ) ) {
+				$map[ $id ] = self::missing_product_ref( $id );
+				continue;
+			}
+
+			if ( 'product_variation' === $post->post_type ) {
+				$variation = wc_get_product( $id );
+				if ( ! $variation instanceof \WC_Product_Variation ) {
+					$map[ $id ] = self::missing_product_ref( $id );
+					continue;
+				}
+				$map[ $id ] = [
+					'id'      => $id,
+					'name'    => wp_specialchars_decode( self::variation_display_name( $variation ) ),
+					// 'edit' context: a SKU-less variation must resolve to its OWN (empty) SKU,
+					// never the parent's. WC_Product_Variation::get_sku() inherits the parent SKU
+					// in view context, so the default read would export the parent's SKU for the
+					// variation — and WC import maps that SKU back to the PARENT, silently
+					// retargeting the link from variation to parent. The inherited SKU also feeds
+					// the picker chips, so a chip search for the shown SKU would find the parent.
+					// Matches the plain-product arm below, which reads raw _sku meta for the same
+					// persistence-safety.
+					'sku'     => (string) $variation->get_sku( 'edit' ),
+					'type'    => 'variation',
+					'status'  => $post->post_status,
+					'missing' => false,
+				];
+				continue;
+			}
+
+			// Plain product — read straight off the primed caches. No WC_Product.
+			$terms = get_the_terms( $id, 'product_type' );
+			$type  = ( $terms && ! is_wp_error( $terms ) ) ? $terms[0]->slug : 'simple';
+
+			$map[ $id ] = [
+				'id'      => $id,
+				'name'    => wp_specialchars_decode( $post->post_title ),
+				'sku'     => (string) get_post_meta( $id, '_sku', true ),
+				'type'    => $type,
+				'status'  => $post->post_status,
+				'missing' => false,
+			];
+		}
+
+		return $map;
+	}
+
+	/**
+	 * Gather the distinct upsell/cross-sell union OWNED BY these products, and resolve it.
+	 *
+	 * Note the direction: this takes OWNERS and returns descriptors for the products they
+	 * point AT. Do not use it to resolve an arbitrary list of IDs (e.g. search results) —
+	 * that is resolve_product_ref_ids(), and passing search hits here would hand back each
+	 * hit's upsells instead of the hit itself.
+	 *
+	 * Reads 'edit' context: the default view getters run through
+	 * woocommerce_product_get_upsell_ids, which third-party code can filter. The grid
+	 * round-trips this value straight back into a write (open picker → add one → Apply),
+	 * so a filtered projection would silently overwrite the stored list.
+	 *
+	 * @param \WC_Product[] $owners
+	 * @return array<int, array> Map of id => ref descriptor.
+	 */
+	public static function build_product_ref_map( array $owners ): array {
+		$ref_ids = [];
+
+		foreach ( $owners as $owner ) {
+			if ( ! $owner instanceof \WC_Product || $owner->is_type( 'variation' ) ) {
+				continue; // Variations do not own these fields.
+			}
+			foreach ( $owner->get_upsell_ids( 'edit' ) as $ref_id ) {
+				$ref_ids[] = (int) $ref_id;
+			}
+			foreach ( $owner->get_cross_sell_ids( 'edit' ) as $ref_id ) {
+				$ref_ids[] = (int) $ref_id;
+			}
+		}
+
+		if ( empty( $ref_ids ) ) {
+			return []; // Stores that don't use these fields pay nothing.
+		}
+
+		return self::resolve_product_ref_ids( $ref_ids );
+	}
+
+	/**
+	 * Descriptor for a ref whose target no longer exists (or was never a product).
+	 *
+	 * @param int $id
+	 * @return array
+	 */
+	private static function missing_product_ref( int $id ): array {
+		return [
+			'id'      => $id,
+			'name'    => null,
+			'sku'     => null,
+			'type'    => null,
+			'status'  => null,
+			'missing' => true,
+		];
+	}
+
+	/**
+	 * Project an ordered ID list onto a ref map, preserving order.
+	 *
+	 * @param int[] $ids
+	 * @param array $ref_map
+	 * @return array[]
+	 */
+	private static function project_product_refs( array $ids, array $ref_map ): array {
+		return array_values( array_map(
+			static fn( int $id ) => $ref_map[ $id ] ?? self::missing_product_ref( $id ),
+			$ids
+		) );
+	}
+
+	/**
 	 * Format a WC_Product_Variation into a flat array for the grid.
 	 *
 	 * @param \WC_Product_Variation $variation
@@ -140,35 +654,7 @@ class Product_Helper {
 		$from = $variation->get_date_on_sale_from();
 		$to   = $variation->get_date_on_sale_to();
 
-		// Build variation display name.
-		// WC stores just the parent title in post_title for variations, so we
-		// append attribute values ourselves. If a custom title has been set on
-		// the variation that differs from the parent, respect it.
-		$parent_title    = get_the_title( $variation->get_parent_id() );
-		$variation_title = $variation->get_title();
-
-		if ( '' !== $variation_title && $variation_title !== $parent_title ) {
-			$name = $variation_title;
-		} else {
-			$attrs = $variation->get_attributes();
-			ksort( $attrs );
-			$term_names = [];
-			foreach ( $attrs as $taxonomy => $slug ) {
-				if ( '' === $slug ) {
-					continue; // Skip "Any" attributes.
-				}
-				$term = get_term_by( 'slug', $slug, $taxonomy );
-				if ( $term && ! is_wp_error( $term ) ) {
-					$term_names[] = $term->name;
-				} else {
-					$term_names[] = $slug;
-				}
-			}
-			$name = $parent_title;
-			if ( ! empty( $term_names ) ) {
-				$name .= ' – ' . implode( ', ', $term_names );
-			}
-		}
+		$name = self::variation_display_name( $variation );
 
 		$data = [
 			'id'                     => $variation->get_id(),
@@ -198,6 +684,22 @@ class Product_Helper {
 			'virtual'                => $variation->get_virtual(),
 			'downloadable'           => $variation->get_downloadable(),
 			'backorders'             => $variation->get_backorders(),
+			// Cost of Goods — variation's own defined value (null = inherit
+			// parent). Getter only when the feature is on (see format_product).
+			'cogs_value'             => self::is_cogs_enabled() ? $variation->get_cogs_value() : null,
+			// Menu order (native wp_posts.menu_order) — the variation's sort
+			// position within its parent. Signed integer, default 0.
+			'menu_order'             => (int) $variation->get_menu_order(),
+			// Featured image upload date. DELIBERATELY present on variations,
+			// unlike date_created/date_modified which are parent-only: a variation
+			// owns its own _thumbnail_id, and the "Image uploaded" filter narrows
+			// variation rows by it. Do not "align" this with the other date fields.
+			'image_date'             => self::get_image_upload_date( (int) $image_id ),
+			// Shipping class — the variation's OWN class. '' means "Same as
+			// parent", which is why get_shipping_class_slug() reads edit context:
+			// WC's view-context getter would inherit the parent's class here and
+			// make every inheriting variation look like it stores an override.
+			'shipping_class'         => self::get_shipping_class_slug( $variation ),
 		];
 
 		return apply_filters( 'wcabe_g2_format_variation', $data, $variation );

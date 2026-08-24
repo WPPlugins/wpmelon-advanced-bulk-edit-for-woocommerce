@@ -7,8 +7,12 @@
 
 namespace WCABE_G2\REST;
 
+use WCABE_G2\Helpers\Page_Size_Helper;
 use WCABE_G2\Helpers\Permission_Helper;
+use WCABE_G2\Helpers\Product_Helper;
+use WCABE_G2\Services\Filter_Service;
 use WCABE_G2\Services\Product_Service;
+use WCABE_G2\Services\View_Service;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -29,6 +33,59 @@ class Products_Controller extends \WP_REST_Controller {
 				'callback'            => [ $this, 'get_items' ],
 				'permission_callback' => [ Permission_Helper::class, 'rest_permission_check' ],
 				'args'                => $this->get_collection_params(),
+			],
+		] );
+
+		register_rest_route( $this->namespace, '/' . $this->rest_base . '/search', [
+			[
+				'methods'             => \WP_REST_Server::READABLE,
+				'callback'            => [ $this, 'search_items' ],
+				'permission_callback' => [ Permission_Helper::class, 'rest_permission_check' ],
+				'args'                => [
+					'term' => [
+						'description'       => __( 'Search term — matches product title, SKU, GTIN, or a bare product ID.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'required'          => true,
+						'type'              => 'string',
+						'minLength'         => 1,
+						'sanitize_callback' => 'sanitize_text_field',
+						'validate_callback' => static function ( $value ) {
+							if ( '' === trim( (string) $value ) ) {
+								return new \WP_Error(
+									'rest_invalid_param',
+									__( 'Search term cannot be empty.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+									[ 'status' => 400 ]
+								);
+							}
+							return true;
+						},
+					],
+					'exclude' => [
+						'description'       => __( 'Product IDs to omit from results (e.g. the product being edited).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'array',
+						'default'           => [],
+						'items'             => [ 'type' => 'integer' ],
+						'sanitize_callback' => static function ( $value ) {
+							if ( ! is_array( $value ) ) {
+								return [];
+							}
+							// intval, NOT absint: absint( -7 ) is 7, so a negative would
+							// silently exclude the wrong product.
+							return array_values( array_filter(
+								array_map( 'intval', $value ),
+								static fn( $id ) => $id > 0
+							) );
+						},
+					],
+					'limit' => [
+						'description'       => __( 'Maximum number of results.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'integer',
+						'default'           => 30,
+						'minimum'           => 1,
+						'maximum'           => 50,
+						'sanitize_callback' => 'absint',
+						'validate_callback' => 'rest_validate_request_arg',
+					],
+				],
 			],
 		] );
 
@@ -60,9 +117,37 @@ class Products_Controller extends \WP_REST_Controller {
 							],
 						],
 					],
+					'batch_id' => [
+						'required'          => false,
+						'type'              => 'string',
+						'description'       => __( 'Optional client-generated identifier correlating all chunks of one save.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'validate_callback' => 'rest_validate_request_arg',
+						'sanitize_callback' => 'sanitize_text_field',
+					],
 				],
 			],
 		] );
+	}
+
+	/**
+	 * Product lookup for the linked-product picker.
+	 *
+	 * Route parsing and response shaping only — the search itself lives in
+	 * Product_Service::search_products(), where the business logic belongs.
+	 *
+	 * @param \WP_REST_Request $request
+	 * @return \WP_REST_Response
+	 */
+	public function search_items( $request ): \WP_REST_Response {
+		$service = new Product_Service();
+
+		$results = $service->search_products(
+			(string) $request->get_param( 'term' ),
+			(array) $request->get_param( 'exclude' ),
+			(int) $request->get_param( 'limit' )
+		);
+
+		return new \WP_REST_Response( $results, 200 );
 	}
 
 	/**
@@ -71,21 +156,11 @@ class Products_Controller extends \WP_REST_Controller {
 	 */
 	public function get_items( $request ): \WP_REST_Response {
 		$page     = absint( $request->get_param( 'page' ) ) ?: 1;
-		$per_page = absint( $request->get_param( 'per_page' ) ) ?: 100;
+		// Clamped again here (the schema's sanitize_callback already ran) because
+		// get_items() must hold the bound for any caller, including internal
+		// dispatches that build a request without the registered schema.
+		$per_page = Page_Size_Helper::clamp( $request->get_param( 'per_page' ) );
 		$include_variations = (bool) $request->get_param( 'include_variations' );
-
-		/**
-		 * Filters the maximum number of products returned per request.
-		 *
-		 * Default 100 is a universal performance safety cap to prevent memory
-		 * exhaustion on shared hosting when variations are expanded. Both Free
-		 * and Pro honor this default — Pro does not raise it. Site admins on
-		 * infrastructure that can handle larger page sizes may filter this.
-		 *
-		 * @param int $max_per_page Default 100.
-		 */
-		$max_per_page = (int) apply_filters( 'wcabe_g2_max_per_page', 100 );
-		$per_page     = min( $per_page, $max_per_page );
 
 		// Build filters array from request params.
 		$filters = [];
@@ -94,9 +169,18 @@ class Products_Controller extends \WP_REST_Controller {
 		if ( ! empty( $search_name ) ) {
 			$filters['search_name'] = sanitize_text_field( $search_name );
 		}
-		$search_sku = $request->get_param( 'search_sku' );
-		if ( ! empty( $search_sku ) ) {
-			$filters['search_sku'] = sanitize_text_field( $search_sku );
+		$search_name_mode = $request->get_param( 'search_name_mode' );
+		if ( in_array( $search_name_mode, Product_Service::TITLE_SEARCH_MODES, true ) ) {
+			$filters['search_name_mode'] = $search_name_mode;
+		}
+		// Strict '' test, not empty(): "0" is a valid SKU.
+		$search_sku = sanitize_text_field( (string) $request->get_param( 'search_sku' ) );
+		if ( '' !== $search_sku ) {
+			$filters['search_sku'] = $search_sku;
+		}
+		$search_sku_mode = $request->get_param( 'search_sku_mode' );
+		if ( in_array( $search_sku_mode, Product_Service::SKU_SEARCH_MODES, true ) ) {
+			$filters['search_sku_mode'] = $search_sku_mode;
 		}
 		$search_description = $request->get_param( 'search_description' );
 		if ( ! empty( $search_description ) ) {
@@ -116,9 +200,32 @@ class Products_Controller extends \WP_REST_Controller {
 			$filters['id_value']    = sanitize_text_field( $id_value );
 		}
 
+		// Product URL filter. Deliberately NOT gated on a non-empty value: the
+		// is_empty / is_not_empty operators are effective with none, so the usual
+		// `if ( ! empty( $value ) )` shape would silently drop them here.
+		$product_url_operator = $request->get_param( 'product_url_operator' ) ?: 'contains';
+		$product_url_value    = View_Service::sanitize_url_filter_value( $request->get_param( 'product_url_value' ) ?? '' );
+		if ( Product_Service::product_url_filter_is_effective( $product_url_operator, $product_url_value ) ) {
+			$filters['product_url_operator'] = $product_url_operator;
+			$filters['product_url_value']    = $product_url_value;
+		}
+
+		// Term-ID filters. A param that is PRESENT but parses to zero valid IDs must match
+		// NOTHING (the [0] sentinel — no term has ID 0), not drop the filter: silently
+		// widening a filtered request back to the whole catalog is the worse failure, and
+		// the same parse feeds CSV export. The presence test is deliberately `'' !==`
+		// rather than `! empty()` — empty('0') is true, so the single most likely corrupt
+		// value would otherwise slip through as "no filter".
 		$category = $request->get_param( 'category' );
-		if ( ! empty( $category ) ) {
-			$filters['category'] = array_filter( array_map( 'absint', explode( ',', $category ) ) );
+		if ( null !== $category && '' !== $category ) {
+			$category_ids        = array_filter( array_map( 'absint', explode( ',', $category ) ) );
+			$filters['category'] = empty( $category_ids ) ? [ 0 ] : $category_ids;
+		}
+
+		$tag = $request->get_param( 'tag' );
+		if ( null !== $tag && '' !== $tag ) {
+			$tag_ids        = array_filter( array_map( 'absint', explode( ',', $tag ) ) );
+			$filters['tag'] = empty( $tag_ids ) ? [ 0 ] : $tag_ids;
 		}
 
 		$type = $request->get_param( 'type' );
@@ -136,6 +243,11 @@ class Products_Controller extends \WP_REST_Controller {
 			$filters['stock_status'] = array_filter( array_map( 'sanitize_text_field', explode( ',', $stock_status ) ) );
 		}
 
+		$filters = Filter_Service::apply_shipping_class_param(
+			$request->get_param( 'shipping_class' ),
+			$filters
+		);
+
 		$price_min = $request->get_param( 'price_min' );
 		if ( null !== $price_min && '' !== $price_min ) {
 			$filters['price_min'] = sanitize_text_field( $price_min );
@@ -144,6 +256,20 @@ class Products_Controller extends \WP_REST_Controller {
 		$price_max = $request->get_param( 'price_max' );
 		if ( null !== $price_max && '' !== $price_max ) {
 			$filters['price_max'] = sanitize_text_field( $price_max );
+		}
+
+		// Cost of Goods range — only honored when the COGS feature is enabled, so a
+		// stale param can't trigger the COGS query path (or get_cogs_value()).
+		if ( Product_Helper::is_cogs_enabled() ) {
+			$cogs_min = $request->get_param( 'cogs_min' );
+			if ( null !== $cogs_min && '' !== $cogs_min ) {
+				$filters['cogs_min'] = sanitize_text_field( $cogs_min );
+			}
+
+			$cogs_max = $request->get_param( 'cogs_max' );
+			if ( null !== $cogs_max && '' !== $cogs_max ) {
+				$filters['cogs_max'] = sanitize_text_field( $cogs_max );
+			}
 		}
 
 		$stock_qty_min = $request->get_param( 'stock_qty_min' );
@@ -156,6 +282,16 @@ class Products_Controller extends \WP_REST_Controller {
 			$filters['stock_qty_max'] = sanitize_text_field( $stock_qty_max );
 		}
 
+		$menu_order_min = $request->get_param( 'menu_order_min' );
+		if ( null !== $menu_order_min && '' !== $menu_order_min ) {
+			$filters['menu_order_min'] = sanitize_text_field( $menu_order_min );
+		}
+
+		$menu_order_max = $request->get_param( 'menu_order_max' );
+		if ( null !== $menu_order_max && '' !== $menu_order_max ) {
+			$filters['menu_order_max'] = sanitize_text_field( $menu_order_max );
+		}
+
 		$manage_stock = $request->get_param( 'manage_stock' );
 		if ( ! empty( $manage_stock ) ) {
 			$filters['manage_stock'] = array_filter( array_map( 'sanitize_text_field', explode( ',', $manage_stock ) ) );
@@ -166,7 +302,18 @@ class Products_Controller extends \WP_REST_Controller {
 			$filters['backorders'] = array_filter( array_map( 'sanitize_text_field', explode( ',', $backorders ) ) );
 		}
 
-		$date_params = [ 'date_created_after', 'date_created_before', 'date_modified_after', 'date_modified_before' ];
+		$date_params = [
+			'date_created_after',
+			'date_created_before',
+			'date_modified_after',
+			'date_modified_before',
+			'sale_start_after',
+			'sale_start_before',
+			'sale_end_after',
+			'sale_end_before',
+			'image_date_after',
+			'image_date_before',
+		];
 		foreach ( $date_params as $param ) {
 			$val = $request->get_param( $param );
 			if ( ! empty( $val ) ) {
@@ -201,8 +348,13 @@ class Products_Controller extends \WP_REST_Controller {
 		 */
 		$filters = apply_filters( 'wcabe_g2_rest_request_filters', $filters, $request );
 
+		// Server-side sort. Whitelisted at the schema level (orderby: id|menu_order);
+		// the service maps these to WC/WP_Query orderby values.
+		$orderby = (string) $request->get_param( 'orderby' );
+		$order   = (string) $request->get_param( 'order' );
+
 		$service = new Product_Service();
-		$data = $service->get_products( $page, $per_page, $include_variations, $filters );
+		$data = $service->get_products( $page, $per_page, $include_variations, $filters, $orderby, $order );
 
 		$response = rest_ensure_response( $data );
 		$response->header( 'X-WP-Total', (string) $data['total'] );
@@ -239,8 +391,13 @@ class Products_Controller extends \WP_REST_Controller {
 			);
 		}
 
+		$batch_id = $request->get_param( 'batch_id' );
+
 		$service = new Product_Service();
-		$results = $service->batch_update( $products );
+		$results = $service->batch_update(
+			$products,
+			[ 'batch_id' => is_string( $batch_id ) ? $batch_id : null ]
+		);
 
 		return rest_ensure_response( [ 'results' => $results ] );
 	}
@@ -280,11 +437,15 @@ class Products_Controller extends \WP_REST_Controller {
 			'per_page' => [
 				'description'       => __( 'Maximum number of items per page.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'              => 'integer',
-				'default'           => 100,
-				'minimum'           => 1,
-				'maximum'           => 100,
-				'sanitize_callback' => 'absint',
-				'validate_callback' => 'rest_validate_request_arg',
+				'default'           => Page_Size_Helper::DEFAULT_PAGE_SIZE,
+				// Deliberately no 'minimum'/'maximum'/'validate_callback': an
+				// out-of-range or malformed per_page must degrade to a clamped
+				// value, never 400 the whole grid fetch. Page_Size_Helper::clamp
+				// bounds every input (including non-scalars) without erroring, so
+				// schema validation would only add a failure mode. The effective
+				// maximum is filterable per site, which a static schema 'maximum'
+				// could not express anyway.
+				'sanitize_callback' => [ Page_Size_Helper::class, 'clamp' ],
 			],
 			'include_variations' => [
 				'description'       => __( 'Include variations interleaved after parent products.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
@@ -292,14 +453,41 @@ class Products_Controller extends \WP_REST_Controller {
 				'default'           => false,
 				'sanitize_callback' => 'rest_sanitize_boolean',
 			],
+			'orderby' => [
+				'description'       => __( 'Server-side sort column.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				'default'           => 'id',
+				'enum'              => [ 'id', 'menu_order' ],
+			],
+			'order' => [
+				'description'       => __( 'Server-side sort direction.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				'default'           => 'desc',
+				'enum'              => [ 'asc', 'desc' ],
+			],
 			'search_name' => [
 				'description'       => __( 'Search by product name.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'              => 'string',
 				'sanitize_callback' => 'sanitize_text_field',
 			],
-			'search_sku' => [
-				'description'       => __( 'Search by SKU. Comma-separated for exact match.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			'search_name_mode' => [
+				'description'       => __( 'Title match mode: all (every word, default), any (any word), or phrase (exact phrase).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'              => 'string',
+				'default'           => 'all',
+				'enum'              => Product_Service::TITLE_SEARCH_MODES,
+				'sanitize_callback' => 'sanitize_text_field',
+			],
+			'search_sku' => [
+				/* translators: %d: maximum number of comma-separated SKU values. */
+				'description'       => sprintf( __( 'Search by SKU. Comma-separate multiple values to match any of them under the selected mode (capped at %d values).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), Product_Service::SKU_SEARCH_MAX_TOKENS ),
+				'type'              => 'string',
+				'sanitize_callback' => 'sanitize_text_field',
+			],
+			'search_sku_mode' => [
+				'description'       => __( 'SKU match mode: contains, is_exactly, not_contains, starts_with, or ends_with. Comma-separated values match any of them (none of them for not_contains). Omit or send an empty string for the legacy behaviour: comma-separated = exact, single value = partial.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				'default'           => '',
+				'enum'              => array_merge( [ '' ], Product_Service::SKU_SEARCH_MODES ),
 				'sanitize_callback' => 'sanitize_text_field',
 			],
 			'search_description' => [
@@ -329,8 +517,27 @@ class Products_Controller extends \WP_REST_Controller {
 				'type'              => 'string',
 				'sanitize_callback' => 'sanitize_text_field',
 			],
+			'product_url_operator' => [
+				'description'       => __( 'Product URL filter operator.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				'default'           => 'contains',
+				'enum'              => Product_Service::PRODUCT_URL_OPERATORS,
+				'sanitize_callback' => 'sanitize_text_field',
+			],
+			'product_url_value' => [
+				'description'       => __( 'Product URL filter value (substring).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				// NOT sanitize_text_field: it strips percent-encoded octets (%20,
+				// %2F), which are legitimate content in a URL substring search.
+				'sanitize_callback' => [ View_Service::class, 'sanitize_url_filter_value' ],
+			],
 			'category' => [
 				'description'       => __( 'Comma-separated category term IDs.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'sanitize_text_field',
+			],
+			'tag' => [
+				'description'       => __( 'Comma-separated tag term IDs.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'              => 'string',
 				'sanitize_callback' => 'sanitize_text_field',
 			],
@@ -348,6 +555,16 @@ class Products_Controller extends \WP_REST_Controller {
 				'description'       => __( 'Comma-separated stock statuses.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'              => 'string',
 				'sanitize_callback' => 'sanitize_text_field',
+			],
+			'shipping_class' => [
+				// No sanitize_callback: sanitize_text_field() strips percent-encoded
+				// octets, which is exactly how WP stores non-ASCII term slugs
+				// (sanitize_title() -> utf8_uri_encode()). That would silently reduce
+				// e.g. a Cyrillic class's slug to '', match-noning every request for
+				// it. Filter_Service::apply_shipping_class_param() is the real
+				// sanitizer — sanitize_title() per comma-separated token.
+				'description' => __( 'Comma-separated shipping class slugs.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'        => 'string',
 			],
 			'price_min' => [
 				'description'       => __( 'Minimum price filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
@@ -377,6 +594,34 @@ class Products_Controller extends \WP_REST_Controller {
 					);
 				},
 			],
+			'cogs_min' => [
+				'description'       => __( 'Minimum Cost of Goods filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'sanitize_text_field',
+				'validate_callback' => function( $value ) {
+					if ( '' === $value ) {
+						return true;
+					}
+					return is_numeric( $value ) ? true : new \WP_Error(
+						'rest_invalid_param',
+						__( 'Cost of Goods must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+					);
+				},
+			],
+			'cogs_max' => [
+				'description'       => __( 'Maximum Cost of Goods filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'sanitize_text_field',
+				'validate_callback' => function( $value ) {
+					if ( '' === $value ) {
+						return true;
+					}
+					return is_numeric( $value ) ? true : new \WP_Error(
+						'rest_invalid_param',
+						__( 'Cost of Goods must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+					);
+				},
+			],
 			'stock_qty_min' => [
 				'description'       => __( 'Minimum stock quantity filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'              => 'string',
@@ -402,6 +647,36 @@ class Products_Controller extends \WP_REST_Controller {
 					return is_numeric( $value ) ? true : new \WP_Error(
 						'rest_invalid_param',
 						__( 'Stock quantity must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+					);
+				},
+			],
+			'menu_order_min' => [
+				'description'       => __( 'Minimum menu order filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'sanitize_text_field',
+				'validate_callback' => function( $value ) {
+					// Integer-only (menu order is a whole number; may be negative) —
+					// deliberately stricter than the decimal-allowing stock_qty filter.
+					if ( '' === $value ) {
+						return true;
+					}
+					return preg_match( '/^-?\d+$/', (string) $value ) ? true : new \WP_Error(
+						'rest_invalid_param',
+						__( 'Menu order must be a whole number.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+					);
+				},
+			],
+			'menu_order_max' => [
+				'description'       => __( 'Maximum menu order filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'sanitize_text_field',
+				'validate_callback' => function( $value ) {
+					if ( '' === $value ) {
+						return true;
+					}
+					return preg_match( '/^-?\d+$/', (string) $value ) ? true : new \WP_Error(
+						'rest_invalid_param',
+						__( 'Menu order must be a whole number.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
 					);
 				},
 			],
@@ -435,6 +710,42 @@ class Products_Controller extends \WP_REST_Controller {
 			],
 			'date_modified_before' => [
 				'description'       => __( 'Filter products modified on or before this date (YYYY-MM-DD).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'sanitize_text_field',
+				'validate_callback' => [ $this, 'validate_date_param' ],
+			],
+			'sale_start_after' => [
+				'description'       => __( 'Filter products whose sale starts on or after this date (YYYY-MM-DD).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'sanitize_text_field',
+				'validate_callback' => [ $this, 'validate_date_param' ],
+			],
+			'sale_start_before' => [
+				'description'       => __( 'Filter products whose sale starts on or before this date (YYYY-MM-DD).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'sanitize_text_field',
+				'validate_callback' => [ $this, 'validate_date_param' ],
+			],
+			'sale_end_after' => [
+				'description'       => __( 'Filter products whose sale ends on or after this date (YYYY-MM-DD).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'sanitize_text_field',
+				'validate_callback' => [ $this, 'validate_date_param' ],
+			],
+			'sale_end_before' => [
+				'description'       => __( 'Filter products whose sale ends on or before this date (YYYY-MM-DD).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'sanitize_text_field',
+				'validate_callback' => [ $this, 'validate_date_param' ],
+			],
+			'image_date_after' => [
+				'description'       => __( 'Filter products whose featured image was uploaded on or after this date (YYYY-MM-DD).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'sanitize_text_field',
+				'validate_callback' => [ $this, 'validate_date_param' ],
+			],
+			'image_date_before' => [
+				'description'       => __( 'Filter products whose featured image was uploaded on or before this date (YYYY-MM-DD).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'              => 'string',
 				'sanitize_callback' => 'sanitize_text_field',
 				'validate_callback' => [ $this, 'validate_date_param' ],

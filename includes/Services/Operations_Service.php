@@ -68,9 +68,14 @@ class Operations_Service {
 	/**
 	 * Duplicate one or more products.
 	 *
+	 * `created_ids` is the authoritative record of what was written: every TOP-LEVEL duplicate
+	 * that saved, in creation order (never the variations duplicate_variations() creates).
+	 * `products` is the subset that could also be formatted for display, and may be SHORTER —
+	 * see the phase-2 comment. Count creations off created_ids; render rows off products.
+	 *
 	 * @param int[] $product_ids Source product IDs.
 	 * @param int   $count       Number of copies to create per source product.
-	 * @return array { success: true, products: [ ... ], failed: [ ... ] }
+	 * @return array { success: true, created_ids: int[], products: [ ... ], failed: [ ... ], warnings?: string[] }
 	 */
 	public function duplicate_products( array $product_ids, int $count = 1 ): array {
 		// Defense in depth — the REST controller also validates, but the service
@@ -78,14 +83,16 @@ class Operations_Service {
 		$count = max( 1, min( (int) $count, self::MAX_COPIES_PER_PRODUCT ) );
 
 		$products           = [];
+		$fresh_products     = [];
 		$failed             = [];
 		$total_var_failures = 0;
 
 		if ( empty( $product_ids ) ) {
 			return [
-				'success'  => true,
-				'products' => [],
-				'failed'   => [],
+				'success'     => true,
+				'created_ids' => [],
+				'products'    => [],
+				'failed'      => [],
 			];
 		}
 
@@ -125,8 +132,12 @@ class Operations_Service {
 				$duplicate->set_category_ids( $source->get_category_ids() );
 				$duplicate->set_tag_ids( $source->get_tag_ids() );
 				$duplicate->set_attributes( $source->get_attributes() );
-				$duplicate->set_upsell_ids( $source->get_upsell_ids() );
-				$duplicate->set_cross_sell_ids( $source->get_cross_sell_ids() );
+				// 'edit' context: the view getters run through
+				// woocommerce_product_get_upsell_ids / _cross_sell_ids, which third-party
+				// code can filter. Copying a filtered projection would bake that plugin's
+				// display-time view permanently into the duplicate's stored data.
+				$duplicate->set_upsell_ids( $source->get_upsell_ids( 'edit' ) );
+				$duplicate->set_cross_sell_ids( $source->get_cross_sell_ids( 'edit' ) );
 
 				if ( $source->is_type( 'variable' ) ) {
 					$duplicate->set_default_attributes( $source->get_default_attributes() );
@@ -143,10 +154,13 @@ class Operations_Service {
 						$total_var_failures += $this->duplicate_variations( $source, $duplicate );
 					}
 
-					// Re-read from DB to get full data (variation_count, etc.).
+					// Re-read from DB to get full data (variation_count, etc.). Formatting is
+					// deferred until every duplicate exists, so linked-product descriptors
+					// are resolved in one batch rather than per copy — a clone carries the
+					// source's upsells/cross-sells, so every duplicate has refs to resolve.
 					$fresh = wc_get_product( $duplicate->get_id() );
 					if ( $fresh ) {
-						$products[] = Product_Helper::format_product( $fresh );
+						$fresh_products[] = $fresh;
 					}
 				} catch ( \Exception $e ) {
 					$failed[] = [
@@ -163,20 +177,80 @@ class Operations_Service {
 			}
 		}
 
+		// Every duplicate above is already IN THE DATABASE. Formatting is presentation, so
+		// nothing below may throw out of this method: an uncaught exception becomes a 500 (no
+		// REST caller wraps us), the client reports "Failed to duplicate products", and the user
+		// retries — creating a SECOND set of copies. \Throwable, not \Exception: third-party
+		// callbacks on wcabe_g2_format_product raise Error/TypeError as readily as Exception.
+		//
+		// created_ids is the truthful record of what was WRITTEN. $products is only what could
+		// also be RENDERED, and may be shorter. Never conflate them: the client counts creations
+		// off created_ids and prepends rows off products.
+		//
+		// TOP-LEVEL ONLY. $fresh_products holds parent duplicates; the variations that
+		// duplicate_variations() saves are deliberately never collected here. Including them
+		// would inflate the "Duplicated N products" count and auto-select variation rows.
+		$created_ids     = array_map( static fn( $p ) => $p->get_id(), $fresh_products );
+		$format_failures = 0;
+
+		if ( ! empty( $fresh_products ) ) {
+			$ref_map = null;
+
+			try {
+				// The hook lets Free's attribute handler and Pro's taxonomy handler warm their
+				// caches before the loop, matching the contract get_products() and batch_update()
+				// follow.
+				do_action( 'wcabe_g2_before_format_products', $created_ids );
+
+				$ref_map = Product_Helper::build_product_ref_map( $fresh_products );
+			} catch ( \Throwable $e ) {
+				// null, NOT []. An empty map makes project_product_refs() mark every ref dead;
+				// null makes format_product() self-resolve per product — slower, but correct.
+				$ref_map = null;
+			}
+
+			foreach ( $fresh_products as $fresh ) {
+				try {
+					$products[] = Product_Helper::format_product( $fresh, $ref_map );
+				} catch ( \Throwable $e ) {
+					// SKIP the row — never push null. useProductOperations' toast reducer does
+					// `'variation_count' in p`, which TypeErrors on a null element. The duplicate
+					// exists; created_ids still counts it, and the warning below tells the user
+					// to reload to see it.
+					$format_failures++;
+				}
+			}
+		}
+
 		$result = [
-			'success'  => true,
-			'products' => $products,
-			'failed'   => $failed,
+			'success'     => true,
+			'created_ids' => $created_ids,
+			'products'    => $products,
+			'failed'      => $failed,
 		];
 
+		$warnings = [];
+
 		if ( $total_var_failures > 0 ) {
-			$result['warnings'] = [
-				sprintf(
-					/* translators: %d: number of failed variations */
-					__( '%d variation(s) failed to duplicate.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-					$total_var_failures
-				),
-			];
+			$warnings[] = sprintf(
+				/* translators: %d: number of failed variations */
+				__( '%d variation(s) failed to duplicate.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				$total_var_failures
+			);
+		}
+
+		if ( $format_failures > 0 ) {
+			// Appended, never replacing — a run can hit both a variation failure and a format
+			// failure, and dropping either would misreport what happened.
+			$warnings[] = sprintf(
+				/* translators: %d: number of duplicates that were created but could not be displayed */
+				__( '%d duplicate(s) were created but could not be displayed. Reload to see them.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				$format_failures
+			);
+		}
+
+		if ( ! empty( $warnings ) ) {
+			$result['warnings'] = $warnings;
 		}
 
 		return $result;

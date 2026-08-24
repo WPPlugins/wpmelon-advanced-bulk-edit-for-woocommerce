@@ -28,6 +28,7 @@ class Main {
 	private function init_hooks(): void {
 		$admin = new Admin();
 		add_action( 'admin_menu', [ $admin, 'register_menu' ] );
+		add_action( 'admin_bar_menu', [ $admin, 'add_admin_bar_link' ], 99 );
 		add_action( 'rest_api_init', [ $this, 'register_rest_routes' ] );
 
 		// Attribute columns — Free feature, always active.
@@ -39,6 +40,9 @@ class Main {
 
 		// Debug tracing — appends server metrics to REST responses when enabled.
 		new Handlers\Debug_Trace_Handler();
+
+		// WordPress save-hook compatibility — Free feature, controlled by plugin setting.
+		new Handlers\WP_Save_Hooks_Handler();
 	}
 
 	public function register_rest_routes(): void {

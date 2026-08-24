@@ -99,6 +99,14 @@ class Attribute_Save_Handler {
 	 * @return array Updated validation errors.
 	 */
 	public function validate_attribute_fields( array $errors, \WC_Product $product, array $changes ): array {
+		// Parent products only. Variation attribute selections are owned by Pro's
+		// variation handler (#131); guard here so this parent handler never processes
+		// a variation even once Pro adds attr_* to the variation allowlist (the
+		// handler builds WC_Product_Attribute objects, which is wrong for variations).
+		if ( $product instanceof \WC_Product_Variation ) {
+			return $errors;
+		}
+
 		$lookup = self::get_field_lookup();
 
 		foreach ( $changes as $data_key => $value ) {
@@ -163,6 +171,12 @@ class Attribute_Save_Handler {
 	 * @param array       $allowed_fields The list of allowed fields.
 	 */
 	public function save_attribute_fields( \WC_Product $product, array $changes, array $allowed_fields ): void {
+		// Parent products only — see validate_attribute_fields(). Pro's variation
+		// handler persists variation attribute selections (#131).
+		if ( $product instanceof \WC_Product_Variation ) {
+			return;
+		}
+
 		$this->new_terms_created = false;
 		$lookup     = self::get_field_lookup();
 		$attributes = $product->get_attributes();

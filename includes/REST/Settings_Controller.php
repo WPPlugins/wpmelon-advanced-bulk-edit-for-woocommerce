@@ -28,6 +28,10 @@ class Settings_Controller extends \WP_REST_Controller {
 			'type'    => 'boolean',
 			'default' => false,
 		],
+		'trigger_wp_save_hooks' => [
+			'type'    => 'boolean',
+			'default' => false,
+		],
 	];
 
 	private const OPTION_KEY = 'wcabe_g2_settings';

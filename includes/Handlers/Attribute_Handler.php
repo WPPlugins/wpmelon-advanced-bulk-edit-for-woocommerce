@@ -45,8 +45,11 @@ class Attribute_Handler {
 	}
 
 	/**
-	 * Ensure term maps are populated. Lazy fallback for contexts
-	 * where before_format_products doesn't fire (batch_update, get_variations).
+	 * Ensure term maps are populated. Lazy fallback for contexts where
+	 * before_format_products doesn't fire (get_variations).
+	 *
+	 * batch_update() DOES fire it now, from its phase-2 formatting block — do not "clean up"
+	 * that do_action on the assumption this fallback covers it.
 	 */
 	private function ensure_term_maps(): void {
 		if ( ! empty( self::$term_maps ) ) {

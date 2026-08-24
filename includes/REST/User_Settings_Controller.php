@@ -7,6 +7,7 @@
 
 namespace WCABE_G2\REST;
 
+use WCABE_G2\Helpers\Page_Size_Helper;
 use WCABE_G2\Helpers\Permission_Helper;
 use WCABE_G2\Services\View_Service;
 
@@ -26,13 +27,27 @@ class User_Settings_Controller extends \WP_REST_Controller {
 	 * current reference pattern.
 	 */
 	private const SCHEMA = [
-		'pageSize'            => [ 'type' => 'integer', 'default' => 100 ],
+		'pageSize'            => [ 'type' => 'integer', 'default' => Page_Size_Helper::DEFAULT_PAGE_SIZE ],
 		'includeVariations'   => [ 'type' => 'boolean', 'default' => false ],
 		'darkMode'            => [ 'type' => 'boolean', 'default' => false ],
 		'rowHeightPreset'     => [ 'type' => 'string',  'default' => 'default' ],
 		'columnState'         => [ 'type' => 'json',    'default' => null ],
 		'imagePreviewEnabled' => [ 'type' => 'boolean', 'default' => true ],
 		'autoLoadProducts'    => [ 'type' => 'boolean', 'default' => true ],
+		'showAdminBarShortcut' => [ 'type' => 'boolean', 'default' => true ],
+		'refreshAfterSave'    => [ 'type' => 'boolean', 'default' => true ],
+		// Working-layout draft (views working-state redesign). filterDraft is the
+		// filter half (view `filters` shape); activeViewId is the baseline pointer
+		// and the load-precedence "has-draft" marker (nullable — never (string)-cast).
+		'filterDraft'         => [ 'type' => 'filters',         'default' => null ],
+		'activeViewId'        => [ 'type' => 'nullable_string', 'default' => null ],
+		// Opaque scope stamp recorded alongside filterDraft, identifying the context
+		// the draft's entity ids were resolved in. Tier-neutral: Free never
+		// interprets the value, it only round-trips it so the frontend can compare
+		// the stored stamp against the current one and discard a draft whose entity
+		// ids belong to a different scope (see stripScopedFilters / filterScopeKey
+		// registry slot). Null = no stamp recorded.
+		'filterScopeKey'      => [ 'type' => 'nullable_string', 'default' => null ],
 	];
 
 	private const VALID_ROW_HEIGHT_PRESETS = [ 'compact', 'default', 'comfortable' ];
@@ -57,8 +72,42 @@ class User_Settings_Controller extends \WP_REST_Controller {
 	}
 
 	public function update_settings( \WP_REST_Request $request ): \WP_REST_Response {
+		$body = $request->get_json_params();
+
+		// Order-safe write gate via a monotonic client _rev (R7.1/R8.1/R8.2). The
+		// settings sync is last-write-wins partial merge, so a stale in-flight request
+		// landing after the unload beacon could clobber individual keys. Stamping every
+		// write with a client _rev and applying-only-if-newer closes that race.
+		//
+		// Read the RAW stored meta for the prior _rev — get_all() is SCHEMA-only and
+		// would drop _rev, so the compare and write-back must use the raw array (R8.1).
+		$raw = get_user_meta( get_current_user_id(), self::META_KEY, true );
+		if ( ! is_array( $raw ) ) {
+			$raw = [];
+		}
+		// Use the RAW numeric value — do NOT (int)-cast. The client seeds _rev from
+		// Date.now() (~1.75e12), which exceeds PHP_INT_MAX on 32-bit PHP where (int)
+		// saturates to 2147483647, collapsing stored and incoming to the same value so
+		// every write after the first is wrongly rejected as stale (review #8). On 32-bit
+		// JSON decodes such a value to a float; on 64-bit it stays an int. Comparing the
+		// raw numeric values is correct on both (PHP compares numerically) and preserves
+		// the stored int type on 64-bit. is_numeric() already validated them.
+		$stored_rev   = ( isset( $raw['_rev'] ) && is_numeric( $raw['_rev'] ) ) ? $raw['_rev'] : null;
+		$incoming_rev = ( isset( $body['_rev'] ) && is_numeric( $body['_rev'] ) ) ? $body['_rev'] : null;
+
+		if ( null !== $incoming_rev ) {
+			// Drop exact-rev replays and older writes.
+			if ( null !== $stored_rev && $incoming_rev <= $stored_rev ) {
+				return rest_ensure_response( self::get_all() );
+			}
+		} elseif ( null !== $stored_rev ) {
+			// Absent _rev applies ONLY before any _rev is stored (pre-_rev install /
+			// first write). Once a _rev exists, treat a missing _rev as stale — else a
+			// no-rev write would reopen the race (R8.2).
+			return rest_ensure_response( self::get_all() );
+		}
+
 		$current = self::get_all();
-		$body    = $request->get_json_params();
 
 		foreach ( self::SCHEMA as $key => $schema ) {
 			if ( ! array_key_exists( $key, $body ) ) {
@@ -74,9 +123,7 @@ class User_Settings_Controller extends \WP_REST_Controller {
 
 				case 'integer':
 					if ( 'pageSize' === $key ) {
-						/** This filter is documented in includes/REST/Products_Controller.php */
-						$max             = (int) apply_filters( 'wcabe_g2_max_per_page', 100 );
-						$current[ $key ] = max( 1, min( absint( $value ), $max ) );
+						$current[ $key ] = Page_Size_Helper::clamp( $value );
 					}
 					// else: no other integer fields defined. Future integer fields
 					// must add their own case here — intentionally unreachable
@@ -101,12 +148,56 @@ class User_Settings_Controller extends \WP_REST_Controller {
 						$current[ $key ] = View_Service::sanitize_column_state( $value );
 					}
 					break;
+
+				case 'filters':
+					if ( null === $value ) {
+						$current[ $key ] = null;
+					} elseif ( is_array( $value ) ) {
+						// Live frontend draft — already the current FilterValues shape,
+						// never a legacy bag shape, so no migration (mirrors columnState).
+						$current[ $key ] = View_Service::sanitize_filter_values( $value );
+					}
+					break;
+
+				case 'nullable_string':
+					// Preserve null/'' as null (don't (string)-cast) so the load-precedence
+					// marker (activeViewId !== null) stays meaningful.
+					if ( null === $value || '' === $value ) {
+						$current[ $key ] = null;
+					} else {
+						$current[ $key ] = sanitize_text_field( (string) $value );
+					}
+					break;
 			}
+		}
+
+		// Re-add the rev into the meta array so the $current = get_all() rebuild
+		// (SCHEMA-only) doesn't erase the stored _rev (R8.1). Newest rev wins.
+		if ( null !== $incoming_rev ) {
+			$current['_rev'] = max( $incoming_rev, $stored_rev ?? 0 );
 		}
 
 		update_user_meta( get_current_user_id(), self::META_KEY, $current );
 
-		return rest_ensure_response( $current );
+		// Return SCHEMA-only settings (get_all strips _rev) so _rev never surfaces
+		// to the client as a setting (R8.1).
+		return rest_ensure_response( self::get_all() );
+	}
+
+	/**
+	 * The stored monotonic sync cursor (_rev), or 0.0 when none has been written yet.
+	 *
+	 * Localized to the client (window.wcabeG2.userSettingsRev) so it can seed its rev
+	 * counter ABOVE the last persisted value. Without this the client seeds from a bare
+	 * Date.now(); a backward wall-clock step between sessions (NTP correction, VM resume,
+	 * wrong RTC, manual change) then makes every new write's _rev look stale, silently
+	 * halting all settings persistence until real time catches up (review #4). This is
+	 * transport, deliberately kept out of get_all()/UserSettings so _rev never surfaces
+	 * as a setting. Returned as float for 32-bit safety (see update_settings, #8).
+	 */
+	public static function get_stored_rev(): float {
+		$raw = get_user_meta( get_current_user_id(), self::META_KEY, true );
+		return ( is_array( $raw ) && isset( $raw['_rev'] ) && is_numeric( $raw['_rev'] ) ) ? (float) $raw['_rev'] : 0.0;
 	}
 
 	/**
@@ -125,14 +216,12 @@ class User_Settings_Controller extends \WP_REST_Controller {
 			$result[ $key ] = array_key_exists( $key, $stored ) ? $stored[ $key ] : $schema['default'];
 		}
 
-		// Defensive clamp on read. The schema and update_settings() already
-		// enforce the bound on writes, but values written to user meta outside
-		// this controller (legacy installs, future schema changes, direct DB
-		// updates) could fall outside it. Same filter and bound as the write path.
+		// Defensive clamp on read. update_settings() already enforces the bound on
+		// writes, but values written to user meta outside this controller (legacy
+		// installs, future schema changes, direct DB updates) or a site that has
+		// since LOWERED wcabe_g2_max_per_page could fall outside it.
 		if ( isset( $result['pageSize'] ) ) {
-			/** This filter is documented in includes/REST/Products_Controller.php */
-			$max                = (int) apply_filters( 'wcabe_g2_max_per_page', 100 );
-			$result['pageSize'] = min( max( 1, (int) $result['pageSize'] ), $max );
+			$result['pageSize'] = Page_Size_Helper::clamp( $result['pageSize'] );
 		}
 
 		return $result;

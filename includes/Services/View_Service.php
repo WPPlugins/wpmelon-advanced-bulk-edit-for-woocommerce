@@ -7,6 +7,8 @@
 
 namespace WCABE_G2\Services;
 
+use WCABE_G2\Helpers\Page_Size_Helper;
+
 defined( 'ABSPATH' ) || exit;
 
 class View_Service {
@@ -94,6 +96,14 @@ class View_Service {
 			if ( is_array( $view['filters'] ?? null ) ) {
 				$view['filters'] = $this->migrate_filters_shape( $view['filters'] );
 			}
+			// Bound a stored page size on read: a site that has since LOWERED
+			// wcabe_g2_max_per_page must not hand the client a size the products
+			// route would silently reduce. Views saved before page_size existed
+			// are deliberately NOT backfilled — the frontend falls back to its
+			// effective default, which keeps "absent" distinguishable from "100".
+			if ( isset( $view['page_size'] ) ) {
+				$view['page_size'] = Page_Size_Helper::clamp( $view['page_size'] );
+			}
 		}
 		unset( $view );
 
@@ -117,6 +127,7 @@ class View_Service {
 			'name'         => sanitize_text_field( mb_substr( $data['name'] ?? '', 0, 100 ) ),
 			'filters'      => $this->sanitize_filters( $data['filters'] ?? [] ),
 			'column_state' => self::sanitize_column_state( $data['column_state'] ?? [] ),
+			'page_size'    => Page_Size_Helper::clamp( $data['page_size'] ?? null ),
 			'is_default'   => ! empty( $data['is_default'] ),
 			'created_at'   => gmdate( 'Y-m-d\TH:i:s\Z' ),
 			'updated_at'   => gmdate( 'Y-m-d\TH:i:s\Z' ),
@@ -170,6 +181,10 @@ class View_Service {
 
 		if ( isset( $data['column_state'] ) ) {
 			$views[ $index ]['column_state'] = self::sanitize_column_state( $data['column_state'] );
+		}
+
+		if ( isset( $data['page_size'] ) ) {
+			$views[ $index ]['page_size'] = Page_Size_Helper::clamp( $data['page_size'] );
 		}
 
 		if ( isset( $data['is_default'] ) ) {
@@ -282,28 +297,129 @@ class View_Service {
 	/**
 	 * Sanitize filters to match the expected FilterValues shape.
 	 *
+	 * Thin instance wrapper: migrate any legacy saved-view bag shape, then delegate
+	 * to the public static sanitizer. Stays private/instance-bound only because the
+	 * migration call (migrate_filters_shape) is instance-bound.
+	 *
 	 * @param array $filters
 	 * @return array
 	 */
 	private function sanitize_filters( array $filters ): array {
+		return self::sanitize_filter_values( $this->migrate_filters_shape( $filters ) );
+	}
+
+	/**
+	 * Sanitize a URL-substring filter value.
+	 *
+	 * Deliberately NOT sanitize_text_field(): that strips percent-encoded octets
+	 * (see wp-includes/formatting.php), so searching for "%20" or "%2F" — both
+	 * common in real product URLs — would silently match nothing. Strips control
+	 * characters and markup, preserves %XX. SQL safety is handled downstream by
+	 * $wpdb->prepare() + esc_like(); this is only about control chars and tags.
+	 *
+	 * @param mixed $value Raw filter value.
+	 * @return string
+	 */
+	public static function sanitize_url_filter_value( $value ): string {
+		if ( ! is_scalar( $value ) ) {
+			return '';
+		}
+
+		$value = wp_check_invalid_utf8( (string) $value );
+		$value = wp_strip_all_tags( $value );
+		// Null bytes and C0/C1 control characters (incl. newlines and tabs).
+		$value = preg_replace( '/[\x00-\x1F\x7F-\x9F]/u', '', $value );
+
+		return trim( (string) $value );
+	}
+
+	/**
+	 * Sanitize a FilterValues blob (scalar fields + dynamic bags) into the canonical
+	 * shape. Public + static so reusable outside view CRUD — the User_Settings
+	 * controller calls it for the filterDraft field (mirrors sanitize_column_state).
+	 *
+	 * No migration here: callers that may receive a legacy bag shape (saved views)
+	 * migrate first via the wrapper; live frontend draft data is already current.
+	 * The migrate-then-sanitize order is behavior-preserving — migration only renames
+	 * the dynamic bags (which the body re-reads), and never touches the scalar fields.
+	 *
+	 * @param array $filters
+	 * @return array
+	 */
+	public static function sanitize_filter_values( array $filters ): array {
 		$allowed_operators = [ '=', '>', '<', '>=', '<=', 'expression' ];
 		$id_operator       = $filters['id_operator'] ?? '=';
 		if ( ! in_array( $id_operator, $allowed_operators, true ) ) {
 			$id_operator = '=';
 		}
 
+		$search_name_mode = $filters['search_name_mode'] ?? 'all';
+		if ( ! in_array( $search_name_mode, Product_Service::TITLE_SEARCH_MODES, true ) ) {
+			$search_name_mode = 'all';
+		}
+
+		// SKU match mode. '' is the legacy "auto" state (comma = exact, single
+		// value = partial), so an unknown mode falls back to it rather than to a
+		// concrete mode. Sanitize the term FIRST — sanitize_text_field trims, so
+		// a whitespace-only term canonicalizes to '' here — and drop the mode
+		// with it: a mode left behind an empty term would make a freshly loaded
+		// view report a phantom "Modified" (same rationale as product URL below).
+		$search_sku      = sanitize_text_field( $filters['search_sku'] ?? '' );
+		$search_sku_mode = $filters['search_sku_mode'] ?? '';
+		if ( ! in_array( $search_sku_mode, Product_Service::SKU_SEARCH_MODES, true ) ) {
+			$search_sku_mode = '';
+		}
+		if ( '' === $search_sku ) {
+			$search_sku_mode = '';
+		}
+
+		// Product URL filter. Canonicalized here as well as in the client store,
+		// because a view can also be created/imported straight through the REST
+		// API: a stale value hidden behind an empty-check operator would persist
+		// and — since the dirty-state baseline compares against the STORED view —
+		// make a freshly loaded view report a phantom "Modified".
+		$product_url_operator = $filters['product_url_operator'] ?? 'contains';
+		if ( ! in_array( $product_url_operator, Product_Service::PRODUCT_URL_OPERATORS, true ) ) {
+			$product_url_operator = 'contains';
+		}
+		$product_url_value = self::sanitize_url_filter_value( $filters['product_url_value'] ?? '' );
+		if ( Product_Service::is_product_url_empty_check( $product_url_operator ) ) {
+			$product_url_value = '';
+		} elseif ( '' === $product_url_value ) {
+			$product_url_operator = 'contains';
+		}
+
 		$sanitized = [
 			// Original fields.
 			'search_name'             => sanitize_text_field( $filters['search_name'] ?? '' ),
-			'search_sku'              => sanitize_text_field( $filters['search_sku'] ?? '' ),
+			'search_name_mode'        => $search_name_mode,
+			'search_sku'              => $search_sku,
+			'search_sku_mode'         => $search_sku_mode,
 			'category'                => array_map( 'absint', (array) ( $filters['category'] ?? [] ) ),
+			'tag'                     => array_map( 'absint', (array) ( $filters['tag'] ?? [] ) ),
 			'type'                    => array_map( 'sanitize_text_field', (array) ( $filters['type'] ?? [] ) ),
 			'status'                  => array_map( 'sanitize_text_field', (array) ( $filters['status'] ?? [] ) ),
 			'stock_status'            => array_map( 'sanitize_text_field', (array) ( $filters['stock_status'] ?? [] ) ),
+			// Slugs. The filter callback drops values that sanitize_title reduced to
+			// '' (junk like '!!!'), and array_values re-indexes so the result is a
+			// JSON array rather than an object — a stored [''] would otherwise read
+			// back as an active filter that matches nothing visible. Strict ''
+			// equality, not array_filter()'s default truthiness: sanitize_title()
+			// can legally produce the string '0', which truthiness would drop too.
+			'shipping_class'          => array_values(
+				array_filter(
+					array_map( 'sanitize_title', (array) ( $filters['shipping_class'] ?? [] ) ),
+					static fn( string $slug ): bool => '' !== $slug
+				)
+			),
 			'price_min'               => sanitize_text_field( $filters['price_min'] ?? '' ),
 			'price_max'               => sanitize_text_field( $filters['price_max'] ?? '' ),
+			'cogs_min'                => sanitize_text_field( $filters['cogs_min'] ?? '' ),
+			'cogs_max'                => sanitize_text_field( $filters['cogs_max'] ?? '' ),
 			'stock_qty_min'           => sanitize_text_field( $filters['stock_qty_min'] ?? '' ),
 			'stock_qty_max'           => sanitize_text_field( $filters['stock_qty_max'] ?? '' ),
+			'menu_order_min'          => sanitize_text_field( $filters['menu_order_min'] ?? '' ),
+			'menu_order_max'          => sanitize_text_field( $filters['menu_order_max'] ?? '' ),
 			'manage_stock'            => array_map( 'sanitize_text_field', (array) ( $filters['manage_stock'] ?? [] ) ),
 			'backorders'              => array_map( 'sanitize_text_field', (array) ( $filters['backorders'] ?? [] ) ),
 
@@ -315,21 +431,28 @@ class View_Service {
 			'id_operator' => $id_operator,
 			'id_value'    => sanitize_text_field( $filters['id_value'] ?? '' ),
 
+			// Product URL filter. NOTE: the value uses sanitize_url_filter_value(),
+			// not sanitize_text_field() — the latter strips percent-encoded octets
+			// (%20, %2F), silently corrupting legitimate URL substring searches.
+			'product_url_operator' => $product_url_operator,
+			'product_url_value'    => $product_url_value,
+
 			// Date filters.
 			'date_created_from'  => sanitize_text_field( $filters['date_created_from'] ?? '' ),
 			'date_created_to'    => sanitize_text_field( $filters['date_created_to'] ?? '' ),
 			'date_modified_from' => sanitize_text_field( $filters['date_modified_from'] ?? '' ),
 			'date_modified_to'   => sanitize_text_field( $filters['date_modified_to'] ?? '' ),
+			'sale_start_from'    => sanitize_text_field( $filters['sale_start_from'] ?? '' ),
+			'sale_start_to'      => sanitize_text_field( $filters['sale_start_to'] ?? '' ),
+			'sale_end_from'      => sanitize_text_field( $filters['sale_end_from'] ?? '' ),
+			'sale_end_to'        => sanitize_text_field( $filters['sale_end_to'] ?? '' ),
+			'image_date_from'    => sanitize_text_field( $filters['image_date_from'] ?? '' ),
+			'image_date_to'      => sanitize_text_field( $filters['image_date_to'] ?? '' ),
 
 			// Dynamic filter bags — sanitized below.
 			'attribute_filters' => [],
 			'extension_filters' => [],
 		];
-
-		// Normalize any pre-Phase-B saved-view shape (old acf_filters /
-		// custom_meta_filters / taxonomy_filters keys) into extension_filters
-		// before the dynamic-bag sanitization below reads it.
-		$filters = $this->migrate_filters_shape( $filters );
 
 		// Attribute filters: Record<string, number[]> — Free feature.
 		if ( is_array( $filters['attribute_filters'] ?? null ) ) {
