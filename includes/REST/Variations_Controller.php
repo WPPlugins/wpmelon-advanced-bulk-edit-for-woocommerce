@@ -14,6 +14,8 @@ defined( 'ABSPATH' ) || exit;
 
 class Variations_Controller extends \WP_REST_Controller {
 
+	use Raises_Resource_Limits;
+
 	protected $namespace = 'wcabe/g2';
 	protected $rest_base = 'products';
 
@@ -40,6 +42,10 @@ class Variations_Controller extends \WP_REST_Controller {
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function get_items( $request ) {
+		// A single parent can carry hundreds of variations, every one of which
+		// get_variations() hydrates — the same shape as a large grid page.
+		$this->raise_resource_limits();
+
 		$product_id = absint( $request->get_param( 'id' ) );
 
 		$service = new Product_Service();

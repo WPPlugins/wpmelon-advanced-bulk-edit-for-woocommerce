@@ -18,6 +18,8 @@ defined( 'ABSPATH' ) || exit;
 
 class Export_Controller extends \WP_REST_Controller {
 
+	use Raises_Resource_Limits;
+
 	const MAX_EXPORT_ROWS = 10000;
 
 	protected $namespace = 'wcabe/g2';
@@ -277,6 +279,41 @@ class Export_Controller extends \WP_REST_Controller {
 						'default'              => [],
 						'additionalProperties' => [ 'type' => 'string' ],
 					],
+					'orderby'            => [
+						'description'       => __( 'Server-side sort column for a filtered export; the file streams in the same order as the grid. Ignored when product_ids is set — that export keeps the order of the ids given.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'default'           => 'id',
+						// Validated at REQUEST time against the live sort-spec table, NOT
+						// as a schema `enum` — see the `orderby` arg in
+						// Products_Controller::get_collection_params() for why an eager
+						// enum is wrong here (Pro spec derivation on every request, derived
+						// ids published in the REST index).
+						'validate_callback' => [ Products_Controller::class, 'validate_orderby' ],
+					],
+					'order'              => [
+						'description'       => __( 'Server-side sort direction.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'default'           => 'desc',
+						'enum'              => [ 'asc', 'desc' ],
+						// Same reason as `delimiter` below: a hand-registered arg gets no
+						// default validate_callback, so the enum needs this to be enforced.
+						'validate_callback' => 'rest_validate_request_arg',
+						'sanitize_callback' => 'sanitize_text_field',
+					],
+					'delimiter'          => [
+						'description'       => __( 'CSV field delimiter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'default'           => 'comma',
+						'enum'              => array_keys( Export_Service::DELIMITERS ),
+						// Hand-registered args get NO default validate_callback (core only
+						// injects rest_validate_request_arg for schema-derived args), and an
+						// explicit sanitize_callback suppresses rest_parse_request_arg's
+						// schema validation — without this line the enum is dead metadata
+						// and an invalid delimiter silently falls back to comma instead of
+						// being rejected with a 400.
+						'validate_callback' => 'rest_validate_request_arg',
+						'sanitize_callback' => 'sanitize_text_field',
+					],
 		];
 
 		/**
@@ -392,24 +429,6 @@ class Export_Controller extends \WP_REST_Controller {
 	}
 
 	/**
-	 * Raise the request's memory and time limits before building the CSV.
-	 *
-	 * Belt and braces. Note wp_raise_memory_limit() only raises as far as
-	 * WP_MAX_MEMORY_LIMIT (256M by default), so on a host already at 256M it is a
-	 * no-op — the memory fix that actually matters is the streaming collection in
-	 * Product_Service, not this call. wc_set_time_limit(300) — not 0 — because this
-	 * is a synchronous web request and should not run unbounded.
-	 *
-	 * TEST SEAM: a fatal-failure test proxy overrides this to a no-op, so exercising
-	 * the failure path doesn't call set_time_limit()/ini_set() on the shared
-	 * PHPUnit process for every run.
-	 */
-	protected function raise_resource_limits(): void {
-		wp_raise_memory_limit( 'admin' );
-		wc_set_time_limit( 300 );
-	}
-
-	/**
 	 * Build the CSV into a temporary stream.
 	 *
 	 * TEST SEAM: this is export() minus the headers/stream/exit tail, so PHPUnit can
@@ -428,6 +447,20 @@ class Export_Controller extends \WP_REST_Controller {
 		$product_ids        = $request->get_param( 'product_ids' );
 		$include_variations = (bool) $request->get_param( 'include_variations' );
 
+		// Outside real REST dispatch (e.g. integration tests calling this method with a
+		// raw request) the route's schema default doesn't apply and get_param() returns
+		// null; (string) null is '', which begin_csv() maps to comma via its unknown-name
+		// fallback — no second default needed here.
+		$delimiter = (string) $request->get_param( 'delimiter' );
+
+		// Same outside-dispatch caveat, same resolution as Products_Controller: the
+		// service treats '' as the default sort ('' has no sort spec; any non-'asc'
+		// direction is DESC), so the raw strings pass straight through. Only the
+		// filtered path sorts server-side — a product_ids export keeps the caller's
+		// order, which the client already builds from the grid's display order (#225).
+		$orderby = (string) $request->get_param( 'orderby' );
+		$order   = (string) $request->get_param( 'order' );
+
 		$units = [
 			'weight_unit'    => $request->get_param( 'weight_unit' ),
 			'dimension_unit' => $request->get_param( 'dimension_unit' ),
@@ -445,7 +478,7 @@ class Export_Controller extends \WP_REST_Controller {
 
 			// begin_csv() once, write_rows() per chunk, all on the SAME instance — that
 			// instance holds the resolved Pro column map every row write reads.
-			$resolved = $export_service->begin_csv( $handle, $columns, true, $units );
+			$resolved = $export_service->begin_csv( $handle, $columns, true, $units, $delimiter );
 
 			$sink = static function ( array $rows ) use ( $export_service, $handle, $resolved ): void {
 				$export_service->write_rows( $handle, $rows, $resolved );
@@ -459,7 +492,10 @@ class Export_Controller extends \WP_REST_Controller {
 					$this->extract_filters( $request ),
 					$include_variations,
 					self::MAX_EXPORT_ROWS,
-					$sink
+					$sink,
+					null,
+					$orderby,
+					$order
 				);
 		} catch ( \Throwable $e ) {
 			// Catch solely to release the handle — the caller never receives it, so
@@ -631,7 +667,11 @@ class Export_Controller extends \WP_REST_Controller {
 		if ( is_array( $attribute_filter ) && ! empty( $attribute_filter ) ) {
 			$sanitized = [];
 			foreach ( $attribute_filter as $slug => $ids_string ) {
-				$sanitized_slug = sanitize_key( $slug );
+				// sanitize_text_field(), not sanitize_key(): WC registers non-Latin
+				// attribute names verbatim (e.g. `pa_цвет`), which sanitize_key()
+				// would collapse to `pa_`. This enforces the pa_* shape only;
+				// existence is gated in Product_Service via taxonomy_exists().
+				$sanitized_slug = sanitize_text_field( (string) $slug );
 				// Only allow pa_* taxonomy slugs.
 				if ( strncmp( $sanitized_slug, 'pa_', 3 ) !== 0 ) {
 					continue;

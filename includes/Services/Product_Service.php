@@ -116,6 +116,136 @@ class Product_Service {
 	public const MENU_ORDER_MAX = 2147483647;
 
 	/**
+	 * Byte cap WordPress applies to a slug's percent-encoded form.
+	 *
+	 * sanitize_title_with_dashes() runs `utf8_uri_encode( $title, 200 )`, so a
+	 * slug is cut at 200 BYTES of its encoded form — ASCII included, and a
+	 * non-Latin character costs 6–12 bytes. The cut is silent.
+	 */
+	public const SLUG_MAX_BYTES = 200;
+
+	/**
+	 * Priority for the observer in slug_exceeds_wp_limit(): one below core's
+	 * sanitize_title_with_dashes() (10, default-filters.php), so a just-in-time
+	 * registration runs immediately before the cap.
+	 */
+	private const SLUG_CAP_OBSERVER_PRIORITY = 9;
+
+	/**
+	 * The installed core's own UTF-8 validity check.
+	 *
+	 * wp_is_valid_utf8() arrived in 6.9 (where seems_utf8() is deprecated and
+	 * the two disagree on overlong sequences and CESU surrogate pairs — the new
+	 * one rejects them). The plugin supports 6.0+, so prefer the current API
+	 * and fall back to what those older cores use themselves. Using the
+	 * installed core's check keeps slug_exceeds_wp_limit() in step with the
+	 * decision sanitize_title_with_dashes() makes on that same install.
+	 *
+	 * @param string $s
+	 * @return bool
+	 */
+	public static function is_valid_utf8_compat( string $s ): bool {
+		if ( function_exists( 'wp_is_valid_utf8' ) ) {
+			return wp_is_valid_utf8( $s );
+		}
+		// phpcs:ignore WordPress.WP.DeprecatedFunctions.seems_utf8Found -- Reached only on WP < 6.9, where wp_is_valid_utf8() does not exist and core's own sanitize_title_with_dashes() still calls seems_utf8(); the plugin supports 6.0+.
+		return seems_utf8( $s );
+	}
+
+	/**
+	 * Whether sanitize_title() would silently cut this slug at SLUG_MAX_BYTES.
+	 *
+	 * Pure predicate. There is no way to ask WordPress: sanitize_title() has no
+	 * uncapped mode and returns <= 200 bytes by construction, and the STORED
+	 * length is not a truncation signal either — the 'save'-context cleanup that
+	 * runs AFTER the cap (curly quotes, soft hyphens, dash collapsing) only
+	 * removes bytes, so a truncated slug can be stored well under 200 (150 'a' +
+	 * 30 curly quotes + 60 'b' stores at 150). A sentinel comparison
+	 * (`sanitize_title( $v ) === sanitize_title( $v . 'x' )`) was rejected too:
+	 * it false-rejects a slug that is exactly 200 bytes.
+	 *
+	 * The cap sits inside sanitize_title_with_dashes(), which is only the
+	 * priority-10 callback on the OPEN 'sanitize_title' filter that
+	 * sanitize_title() applies after remove_accents(). What the cap measures is
+	 * therefore whatever the rest of that chain hands it, and that varies per
+	 * site: Cyr-To-Lat-style plugins hook at 9 and shrink Cyrillic to ASCII
+	 * before the cap (40 × 'ж' is 80 bytes there, not 240), while WPML hooks at
+	 * 10 for German/Danish and RE-ENTERS sanitize_title() on the raw title with
+	 * ø→oe, ä→ae, ß→ss, so the cap runs a second time on a longer string (40 × 'ø'
+	 * + 160 × 'a' is 200 bytes to core alone, 240 on that install — reproduced).
+	 * A hand-rolled mirror of core's stages cannot see any of that.
+	 *
+	 * So this OBSERVES the real chain: it registers a callback at priority 9
+	 * just in time (WP_Hook runs a priority's callbacks in registration order,
+	 * so a late registration runs last among the <= 9 callbacks — immediately
+	 * before sanitize_title_with_dashes()), calls sanitize_title() exactly as the
+	 * save will, and has the observer measure the UNCAPPED encoding of the
+	 * string it receives. The last invocation wins: a re-entrant filter like
+	 * WPML's fires the observer again with the expanded title, and that nested
+	 * call is the one whose output core returns.
+	 *
+	 * The observer mirrors only sanitize_title_with_dashes()'s own pre-cap
+	 * stages — strip_tags(), the percent-octet dance (which also rewrites
+	 * literal ASCII `---XX---` to `%XX`), the UTF-8 validity gate, the
+	 * mbstring-guarded lowercase, then utf8_uri_encode() with no length. Those
+	 * have been byte-identical since WP 2.x (bar seems_utf8 → wp_is_valid_utf8,
+	 * handled by is_valid_utf8_compat()); everything upstream of them —
+	 * remove_accents() with its locale rules, NFC normalisation and Latin-1
+	 * repair, plus every third-party callback — is core's own work, observed
+	 * rather than re-derived. Keep the observer's stages in order and verbatim.
+	 *
+	 * Invalid UTF-8 mirrors core: no encoding, no cap, so never "too long" here.
+	 * It is unreachable via REST anyway (JSON decoding rejects it), and the
+	 * column length is then wpdb's concern, not this check's.
+	 *
+	 * @param string $value Raw wire value.
+	 * @return bool
+	 */
+	public static function slug_exceeds_wp_limit( string $value ): bool {
+		$exceeds  = false;
+		$observer = static function ( $title ) use ( &$exceeds ) {
+			$length  = self::uncapped_slug_bytes( (string) $title );
+			$exceeds = null !== $length && $length > self::SLUG_MAX_BYTES;
+			return $title;
+		};
+
+		add_filter( 'sanitize_title', $observer, self::SLUG_CAP_OBSERVER_PRIORITY );
+		try {
+			sanitize_title( $value );
+		} finally {
+			remove_filter( 'sanitize_title', $observer, self::SLUG_CAP_OBSERVER_PRIORITY );
+		}
+
+		return $exceeds;
+	}
+
+	/**
+	 * The encoded byte length sanitize_title_with_dashes() would measure this
+	 * title at with its 200-byte cap removed, or null where core skips encoding
+	 * (invalid UTF-8). $title is what the 'sanitize_title' filter chain hands to
+	 * that callback — see slug_exceeds_wp_limit().
+	 *
+	 * @param string $title Title as received by the priority-10 callback.
+	 * @return int|null
+	 */
+	private static function uncapped_slug_bytes( string $title ): ?int {
+		$title = strip_tags( $title ); // phpcs:ignore WordPress.WP.AlternativeFunctions.strip_tags_strip_tags -- mirroring sanitize_title_with_dashes() byte-for-byte.
+		// Preserve escaped octets, drop lone percent signs, restore octets.
+		$title = preg_replace( '|%([a-fA-F0-9][a-fA-F0-9])|', '---$1---', $title );
+		$title = str_replace( '%', '', $title );
+		$title = preg_replace( '|---([a-fA-F0-9][a-fA-F0-9])---|', '%$1', $title );
+
+		if ( ! self::is_valid_utf8_compat( $title ) ) {
+			return null;
+		}
+		if ( function_exists( 'mb_strtolower' ) ) {
+			$title = mb_strtolower( $title, 'UTF-8' );
+		}
+
+		return strlen( utf8_uri_encode( $title ) );
+	}
+
+	/**
 	 * Private WP_Query marker scoping search_products()'s posts_join / posts_where callbacks
 	 * to our own query. Without it those filters would apply to every WP_Query alive while
 	 * they are registered — see the comment at the callbacks.
@@ -130,11 +260,71 @@ class Product_Service {
 	private const PRODUCT_URL_QUERY_VAR = 'wcabe_product_url_filter';
 
 	/**
+	 * Private WP_Query marker scoping get_products()'s server-sort posts_clauses
+	 * callback to our own query. Same rationale and shape as the two markers above —
+	 * and more critical here, because the callback REPLACES the ORDER BY wholesale
+	 * rather than appending a predicate. Doubles as a sentinel on the
+	 * wc_get_products() args: the marker filter fires for EVERY Woo product query
+	 * while registered, so it only stamps the WP_Query args when the originating
+	 * query vars carry this sentinel — a nested wc_get_products() call started by a
+	 * third-party listener during ours is left untouched. See build_sort_clauses().
+	 */
+	private const SORT_QUERY_VAR = 'wcabe_sort';
+
+	/**
+	 * get_products_wc_crud() query modes.
+	 *
+	 * PAGE             — one LIMIT/OFFSET page of WC_Product objects with totals (the grid).
+	 * IDS              — the matching ids only, in sort order, capped at $per_page, no
+	 *                    FOUND_ROWS (the export's one-shot catalogue selection).
+	 * IDS_ALL_VARIABLE — every matching VARIABLE parent id, unbounded, unsorted (the
+	 *                    variation-total helper).
+	 */
+	private const QUERY_MODE_PAGE             = 'page';
+	private const QUERY_MODE_IDS              = 'ids';
+	private const QUERY_MODE_IDS_ALL_VARIABLE = 'ids_all_variable';
+
+	/**
+	 * Alias under which build_sort_clauses() joins wc_product_meta_lookup. Other
+	 * filters join the same table under their own aliases (`wcabe_sku_lookup` for
+	 * SKU search, `wcabe_ref_lookup` for linked-product refs), so the join guard
+	 * checks for this exact alias, never the bare table name.
+	 */
+	private const SORT_LOOKUP_ALIAS = 'wcabe_sort_lookup';
+
+	/**
+	 * Shared curated allowlist for bundle-style third-party parent types
+	 * ('bundle' #137, 'yith_bundle' #188). The 'simple' list minus
+	 * virtual/downloadable — both plugins derive those from their own bundle
+	 * settings, so direct writes would fight them. Prices and stock are valid:
+	 * static/flat-priced bundles store them natively (WC PB's dynamic pricing
+	 * and YITH Premium's per-item pricing recompute on their own saves —
+	 * accepted; see smoke TPT-4/TPT-10). Referenced by both ALLOWED_FIELDS
+	 * entries so the two types cannot drift apart silently; a deliberate
+	 * divergence (e.g. the TPT-10 shrink contingency) means splitting this
+	 * const back into per-type lists. Mirrored in the TS EDITABLE_FIELDS
+	 * (editable-fields.ts) — keep both in lockstep.
+	 */
+	private const BUNDLE_ALLOWED_FIELDS = [
+		'name', 'sku', 'slug', 'regular_price', 'sale_price', 'stock_quantity', 'stock_status', 'status', 'catalog_visibility',
+		'cogs_value',
+		'date_created',
+		'categories', 'tags', 'description', 'short_description',
+		'weight', 'length', 'width', 'height', 'shipping_class',
+		'date_on_sale_from', 'date_on_sale_to',
+		'featured',
+		'manage_stock', 'backorders',
+		'image_id', 'gallery_image_ids',
+		'upsell_ids', 'cross_sell_ids',
+		'menu_order',
+	];
+
+	/**
 	 * Allowed editable fields per product type.
 	 */
 	private const ALLOWED_FIELDS = [
 		'simple'   => [
-			'name', 'sku', 'regular_price', 'sale_price', 'stock_quantity', 'stock_status', 'status', 'catalog_visibility',
+			'name', 'sku', 'slug', 'regular_price', 'sale_price', 'stock_quantity', 'stock_status', 'status', 'catalog_visibility',
 			'cogs_value',
 			'date_created',
 			'categories', 'tags', 'description', 'short_description',
@@ -147,7 +337,7 @@ class Product_Service {
 			'menu_order',
 		],
 		'variable' => [
-			'name', 'sku', 'status', 'catalog_visibility',
+			'name', 'sku', 'slug', 'status', 'catalog_visibility',
 			'cogs_value',
 			'date_created',
 			'categories', 'tags', 'description', 'short_description',
@@ -170,7 +360,7 @@ class Product_Service {
 			'menu_order',
 		],
 		'grouped'  => [
-			'name', 'sku', 'status', 'catalog_visibility',
+			'name', 'sku', 'slug', 'status', 'catalog_visibility',
 			'date_created',
 			'categories', 'tags', 'description', 'short_description',
 			'featured',
@@ -183,7 +373,7 @@ class Product_Service {
 			'menu_order',
 		],
 		'external' => [
-			'name', 'sku', 'regular_price', 'sale_price', 'stock_status', 'status', 'catalog_visibility',
+			'name', 'sku', 'slug', 'regular_price', 'sale_price', 'stock_status', 'status', 'catalog_visibility',
 			'cogs_value',
 			'date_created',
 			'categories', 'tags', 'description', 'short_description',
@@ -199,23 +389,11 @@ class Product_Service {
 			// External-only: the affiliate/destination link (WC_Product_External).
 			'product_url',
 		],
-		// WooCommerce Product Bundles (third-party type, #137). The 'simple' list
-		// minus virtual/downloadable — Bundles derives those from its own
-		// "assembled/unassembled" settings, so direct writes would fight the plugin.
-		// Prices and stock are valid: static-priced bundles store them natively.
-		'bundle'   => [
-			'name', 'sku', 'regular_price', 'sale_price', 'stock_quantity', 'stock_status', 'status', 'catalog_visibility',
-			'cogs_value',
-			'date_created',
-			'categories', 'tags', 'description', 'short_description',
-			'weight', 'length', 'width', 'height', 'shipping_class',
-			'date_on_sale_from', 'date_on_sale_to',
-			'featured',
-			'manage_stock', 'backorders',
-			'image_id', 'gallery_image_ids',
-			'upsell_ids', 'cross_sell_ids',
-			'menu_order',
-		],
+		// WooCommerce Product Bundles (third-party type, #137) and YITH Product
+		// Bundles (#188) share BUNDLE_ALLOWED_FIELDS — see its docblock for the
+		// virtual/downloadable exclusion and pricing-mode rationale.
+		'bundle'      => self::BUNDLE_ALLOWED_FIELDS,
+		'yith_bundle' => self::BUNDLE_ALLOWED_FIELDS,
 	];
 
 	/**
@@ -229,7 +407,7 @@ class Product_Service {
 	 * (editable-fields.ts) — keep both in lockstep.
 	 */
 	private const DEFAULT_ALLOWED_FIELDS = [
-		'name', 'sku', 'status', 'catalog_visibility',
+		'name', 'sku', 'slug', 'status', 'catalog_visibility',
 		'date_created',
 		'categories', 'tags', 'description', 'short_description',
 		'weight', 'length', 'width', 'height', 'shipping_class',
@@ -315,7 +493,7 @@ class Product_Service {
 	 * @param int    $per_page
 	 * @param bool   $include_variations
 	 * @param array  $filters Optional filter criteria.
-	 * @param string $orderby Sort column: 'id' (default) or 'menu_order'.
+	 * @param string $orderby Sort column: 'id' (default) or any key of get_sort_specs().
 	 * @param string $order   Sort direction: 'asc' or 'desc' (default).
 	 * @return array
 	 */
@@ -327,87 +505,9 @@ class Product_Service {
 		string $orderby = 'id',
 		string $order = 'desc'
 	): array {
-		$query_result = $this->get_products_wc_crud( $page, $per_page, $filters, $include_variations, false, $orderby, $order );
+		$query_result = $this->get_products_wc_crud( $page, $per_page, $filters, $include_variations, self::QUERY_MODE_PAGE, $orderby, $order );
 
-		// Allow Pro to prime caches before per-product formatting.
-		$product_ids = array_map( fn( $p ) => $p->get_id(), $query_result['products'] );
-		do_action( 'wcabe_g2_before_format_products', $product_ids );
-
-		// Prime the post cache for every attachment ID referenced on this page — the
-		// gallery IDs and each product's featured image — in a single query, so that
-		// wp_get_attachment_image_url() and get_image_upload_date() inside
-		// format_product() hit the object cache instead of making individual DB
-		// queries (N+1 prevention).
-		$attachment_ids_to_prime = [];
-		foreach ( $query_result['products'] as $product ) {
-			$gids = $product->get_gallery_image_ids();
-			if ( ! empty( $gids ) ) {
-				array_push( $attachment_ids_to_prime, ...$gids );
-			}
-			// Both contexts: view feeds wp_get_attachment_image_url() (thumbnail_url),
-			// edit/raw feeds get_image_upload_date() (image_date). They differ only
-			// when a plugin hooks woocommerce_product_get_image_id; array_unique
-			// below collapses them on every other site.
-			$featured_id = (int) $product->get_image_id();
-			if ( $featured_id > 0 ) {
-				$attachment_ids_to_prime[] = $featured_id;
-			}
-			$raw_featured_id = (int) $product->get_image_id( 'edit' );
-			if ( $raw_featured_id > 0 && $raw_featured_id !== $featured_id ) {
-				$attachment_ids_to_prime[] = $raw_featured_id;
-			}
-		}
-		if ( ! empty( $attachment_ids_to_prime ) ) {
-			_prime_post_caches( array_unique( $attachment_ids_to_prime ), false, false );
-		}
-
-		// Batch-resolve every upsell/cross-sell ref on the page in one pass. Returns []
-		// (and primes nothing) when no product on the page has refs, so stores that don't
-		// use these fields pay nothing. Must be passed into format_product() explicitly —
-		// array_map() would only pass one arg, and the null fallback would resolve each
-		// product's refs individually, i.e. the N+1 this exists to prevent.
-		$ref_map = Product_Helper::build_product_ref_map( $query_result['products'] );
-
-		$formatted = array_map(
-			static fn( $product ) => Product_Helper::format_product( $product, $ref_map ),
-			$query_result['products']
-		);
-
-		// Interleave variations if requested.
-		if ( $include_variations ) {
-			// Batch-prime variation caches to prevent N+1 queries.
-			// format_product() already called get_children() for variation_count,
-			// so this second get_children() call returns from WC's internal cache.
-			$children_map           = [];
-			$variation_ids_to_prime = [];
-			foreach ( $query_result['products'] as $product ) {
-				// instanceof, not is_type('variable'): third-party variable
-				// subclasses (variable-subscription, …) carry variations too (#137).
-				if ( $product instanceof \WC_Product_Variable ) {
-					$children = $product->get_children();
-					$children_map[ $product->get_id() ] = $children;
-					array_push( $variation_ids_to_prime, ...$children );
-				}
-			}
-			if ( ! empty( $variation_ids_to_prime ) ) {
-				$unique_variation_ids = array_unique( $variation_ids_to_prime );
-
-				// Primes post objects, postmeta, and object term caches in ~3 batch
-				// queries. Uses both flags = true intentionally: WC's data store reads
-				// ALL postmeta per product (not specific keys), and extensions reading
-				// from term/post-meta caches benefit from this priming.
-				// Do not "optimize" to targeted key-specific priming — it would break
-				// the broad cache coverage and cause individual queries to reappear.
-				_prime_post_caches( $unique_variation_ids, true, true );
-
-				// Prime attachment post caches for variation images so
-				// wp_get_attachment_image_url() inside format_variation() doesn't
-				// trigger per-image DB queries.
-				$this->prime_variation_image_caches( $unique_variation_ids );
-			}
-
-			$formatted = $this->interleave_variations( $formatted, $filters, $children_map );
-		}
+		$formatted = $this->format_products_page( $query_result['products'], $include_variations, $filters );
 
 		$response = [
 			'products'    => $formatted,
@@ -434,6 +534,135 @@ class Product_Service {
 		}
 
 		return $response;
+	}
+
+	/**
+	 * Format one page of WC_Product objects into grid rows — the shared half of
+	 * get_products() (the grid) and stream_products() (the export), which differ
+	 * only in how they SELECT the page.
+	 *
+	 * Fires wcabe_g2_before_format_products for the page, primes the attachment
+	 * and (when interleaving) variation caches in batch, formats each product
+	 * against ONE shared ref map, and interleaves the matching variations under
+	 * their parents. The priming calls are load-bearing — see the notes inline.
+	 *
+	 * @param \WC_Product[] $wc_products        The page, in output order.
+	 * @param bool          $include_variations Interleave variations under their parents.
+	 * @param array         $filters            Sanitized filters (variation narrowing).
+	 * @return array[] Formatted rows.
+	 */
+	private function format_products_page( array $wc_products, bool $include_variations, array $filters ): array {
+		// Allow Pro to prime caches before per-product formatting.
+		$product_ids = array_map( fn( $p ) => $p->get_id(), $wc_products );
+		do_action( 'wcabe_g2_before_format_products', $product_ids );
+
+		// Prime the post cache for every attachment ID referenced on this page — the
+		// gallery IDs and each product's featured image — in a single query, so that
+		// wp_get_attachment_image_url() and get_image_upload_date() inside
+		// format_product() hit the object cache instead of making individual DB
+		// queries (N+1 prevention).
+		$attachment_ids_to_prime = [];
+		foreach ( $wc_products as $product ) {
+			$gids = $product->get_gallery_image_ids();
+			if ( ! empty( $gids ) ) {
+				array_push( $attachment_ids_to_prime, ...$gids );
+			}
+			// Both contexts: view feeds wp_get_attachment_image_url() (thumbnail_url),
+			// edit/raw feeds get_image_upload_date() (image_date). They differ only
+			// when a plugin hooks woocommerce_product_get_image_id; array_unique
+			// below collapses them on every other site.
+			$featured_id = (int) $product->get_image_id();
+			if ( $featured_id > 0 ) {
+				$attachment_ids_to_prime[] = $featured_id;
+			}
+			$raw_featured_id = (int) $product->get_image_id( 'edit' );
+			if ( $raw_featured_id > 0 && $raw_featured_id !== $featured_id ) {
+				$attachment_ids_to_prime[] = $raw_featured_id;
+			}
+		}
+		if ( ! empty( $attachment_ids_to_prime ) ) {
+			_prime_post_caches( array_unique( $attachment_ids_to_prime ), false, false );
+		}
+
+		// Batch-resolve every upsell/cross-sell ref on the page in one pass. Returns []
+		// (and primes nothing) when no product on the page has refs, so stores that don't
+		// use these fields pay nothing. Must be passed into format_product() explicitly —
+		// array_map() would only pass one arg, and the null fallback would resolve each
+		// product's refs individually, i.e. the N+1 this exists to prevent.
+		$ref_map = Product_Helper::build_product_ref_map( $wc_products );
+
+		$formatted = array_map(
+			static fn( $product ) => Product_Helper::format_product( $product, $ref_map ),
+			$wc_products
+		);
+
+		// Interleave variations if requested.
+		if ( $include_variations ) {
+			// Batch-prime variation caches to prevent N+1 queries.
+			// format_product() already called get_children() for variation_count,
+			// so this second get_children() call returns from WC's internal cache.
+			$children_map = [];
+			foreach ( $wc_products as $product ) {
+				// instanceof, not is_type('variable'): third-party variable
+				// subclasses (variable-subscription, …) carry variations too (#137).
+				if ( $product instanceof \WC_Product_Variable ) {
+					$children_map[ $product->get_id() ] = $product->get_children();
+				}
+			}
+
+			// Pre-filter in SQL BEFORE priming: drop the children that provably
+			// cannot pass variation_matches_filters(), so only candidates are primed
+			// and hydrated (#218). PHP remains the authoritative gate afterwards —
+			// the rendered rows are unchanged, only the hydration volume drops.
+			$child_spec = $this->resolve_variation_child_spec( $filters );
+			if (
+				null !== $child_spec
+				/**
+				 * Filters whether variations are pre-narrowed in SQL before hydration.
+				 *
+				 * Default true. The pre-filter compares STORED meta, while the PHP gate
+				 * compares what WooCommerce REPORTS; the two agree on every core path,
+				 * but a plugin that alters a variation's reported value through a
+				 * view-context getter filter, or redirects meta reads (WPML-style),
+				 * could make a stored value fail here for a child PHP would keep.
+				 * Return false to hydrate every child of every parent on the page
+				 * and let variation_matches_filters() alone decide.
+				 *
+				 * @param bool  $narrow  Whether to run the SQL pre-filter.
+				 * @param array $filters The active filters.
+				 */
+				&& (bool) apply_filters( 'wcabe_g2_sql_narrow_variations', true, $filters )
+			) {
+				$children_map = $this->narrow_children_by_sql( $children_map, $child_spec );
+			}
+
+			$variation_ids_to_prime = [];
+			foreach ( $children_map as $children ) {
+				if ( ! empty( $children ) ) {
+					array_push( $variation_ids_to_prime, ...$children );
+				}
+			}
+			if ( ! empty( $variation_ids_to_prime ) ) {
+				$unique_variation_ids = array_unique( $variation_ids_to_prime );
+
+				// Primes post objects, postmeta, and object term caches in ~3 batch
+				// queries. Uses both flags = true intentionally: WC's data store reads
+				// ALL postmeta per product (not specific keys), and extensions reading
+				// from term/post-meta caches benefit from this priming.
+				// Do not "optimize" to targeted key-specific priming — it would break
+				// the broad cache coverage and cause individual queries to reappear.
+				_prime_post_caches( $unique_variation_ids, true, true );
+
+				// Prime attachment post caches for variation images so
+				// wp_get_attachment_image_url() inside format_variation() doesn't
+				// trigger per-image DB queries.
+				$this->prime_variation_image_caches( $unique_variation_ids );
+			}
+
+			$formatted = $this->interleave_variations( $formatted, $filters, $children_map );
+		}
+
+		return $formatted;
 	}
 
 	/**
@@ -494,35 +723,53 @@ class Product_Service {
 	}
 
 	/**
-	 * Default page size for stream_products() when the caller doesn't specify one.
+	 * Default chunk size for stream_products() when the caller doesn't specify one.
 	 *
-	 * The variation-mode value is deliberately smaller. Page size bounds PARENTS,
-	 * not emitted rows: get_products() primes and formats every variation of a
-	 * page's parents before the stream can slice, so a variation-heavy page is the
-	 * export's residual memory spike. 25 parents reduces the typical spike (a single
-	 * parent with hundreds of variations can still exceed it).
+	 * The variation-mode value is deliberately smaller. Chunk size bounds PARENTS,
+	 * not emitted rows: format_products_page() primes and formats every variation
+	 * of a chunk's parents before the stream can slice, so a variation-heavy chunk
+	 * is the export's residual memory spike. 25 parents reduces the typical spike (a
+	 * single parent with hundreds of variations can still exceed it).
 	 */
 	private const STREAM_PAGE_SIZE            = 100;
 	private const STREAM_PAGE_SIZE_VARIATIONS = 25;
 
 	/**
-	 * Page through filtered products, handing each formatted page to $consumer.
+	 * Stream filtered products in the requested sort order, handing each formatted
+	 * chunk to $consumer.
 	 *
-	 * The export path's collection seam. Nothing accumulates here — each page is
-	 * released before the next query runs — which is what keeps a 10k-row export
-	 * inside a modest memory_limit. Lives in the service (not the controller)
-	 * because Export_Controller::export() terminates with exit() and so cannot be
-	 * reached from PHPUnit; this method is the covered half.
+	 * The export path's collection seam. The catalogue is SELECTED once — one
+	 * ids-only query in sort order, capped at $max_rows (parents never outnumber
+	 * emitted rows, so the cap is a valid superset) — and then HYDRATED in chunks
+	 * of $per_page from the primed post cache. The sort therefore runs exactly once,
+	 * as a plain ORDER BY … LIMIT with no FOUND_ROWS: paging the sorted query with
+	 * LIMIT/OFFSET instead would rebuild the derived-table join and the filesort on
+	 * every page, under SQL_CALC_FOUND_ROWS (#225 review).
 	 *
-	 * $consumer is called once per NON-EMPTY page. Cache releases run for every
-	 * page regardless, including pages that yielded nothing and pages whose
-	 * collection or consumption threw.
+	 * The id snapshot freezes parent MEMBERSHIP and ORDER; values and children are
+	 * read later, per chunk. A product trashed or deleted between the snapshot and
+	 * its chunk is emitted as it is then / dropped — accepted; the OFFSET loop this
+	 * replaced had the worse converse (rows shifting across page boundaries).
+	 *
+	 * Nothing accumulates across chunks — each chunk's objects and rows are
+	 * released before the next is hydrated — which is what keeps a 10k-row export
+	 * inside a modest memory_limit. Hydration memory is bounded by the parents per
+	 * chunk PLUS their variations (a single parent with thousands of children is
+	 * still the residual spike). Lives in the service (not the controller) because
+	 * Export_Controller::export() terminates with exit() and so cannot be reached
+	 * from PHPUnit; this method is the covered half.
+	 *
+	 * $consumer is called once per NON-EMPTY chunk. Cache releases run for every
+	 * chunk regardless, including chunks that yielded nothing and chunks whose
+	 * hydration or consumption threw.
 	 *
 	 * @param array    $filters            Sanitized filters.
 	 * @param bool     $include_variations Interleave variations under their parents.
 	 * @param int      $max_rows           Hard cap on total rows emitted.
 	 * @param callable $consumer           fn( array $formatted_rows ): void
-	 * @param int|null $per_page           Page size. Null = STREAM_PAGE_SIZE(_VARIATIONS).
+	 * @param int|null $per_page           Parents per chunk. Null = STREAM_PAGE_SIZE(_VARIATIONS).
+	 * @param string   $orderby            Sort column id (see get_sortable_columns()).
+	 * @param string   $order              'asc' | 'desc'.
 	 * @return int Total rows emitted (0..$max_rows).
 	 */
 	public function stream_products(
@@ -530,7 +777,9 @@ class Product_Service {
 		bool $include_variations,
 		int $max_rows,
 		callable $consumer,
-		?int $per_page = null
+		?int $per_page = null,
+		string $orderby = 'id',
+		string $order = 'desc'
 	): int {
 		if ( $max_rows <= 0 ) {
 			return 0;
@@ -540,65 +789,100 @@ class Product_Service {
 			$per_page = $include_variations ? self::STREAM_PAGE_SIZE_VARIATIONS : self::STREAM_PAGE_SIZE;
 		}
 
-		// The export never reads total_with_variations, but get_products() would run
-		// an extra COUNT for it on EVERY page. Suppress it for the duration of the
-		// loop. A unique closure, not __return_false: removing the shared string
-		// callback could unhook a registration someone else made.
-		$suppress_variation_total = static fn() => false;
-		add_filter( 'wcabe_g2_compute_variation_total', $suppress_variation_total, 999 );
-
+		$ids   = $this->get_matching_product_ids( $filters, $include_variations, $orderby, $order, $max_rows );
 		$count = 0;
-		$page  = 1;
 
-		try {
-			do {
-				// Collection lives INSIDE the try: get_products() primes caches and runs
-				// third-party format filters (Pro's ACF reads, for one), so a throw
-				// during collection must still release what it allocated.
-				try {
-					$result      = $this->get_products( $page, $per_page, $include_variations, $filters );
-					$rows        = $result['products'];
-					$total_pages = (int) $result['total_pages'];
+		foreach ( array_chunk( $ids, max( 1, $per_page ) ) as $chunk ) {
+			// Hydration lives INSIDE the try: it primes caches and runs third-party
+			// format filters (Pro's ACF reads, for one), so a throw there must still
+			// release what it allocated.
+			try {
+				// One batch prime per chunk, then PK reads from the cache — the same
+				// hydration as get_products_by_ids(); order is the chunk's order.
+				Product_Helper::prime_product_caches( $chunk );
 
-					// Detach the page from $result before the next query, or two pages
-					// would be live at once.
-					unset( $result );
-
-					// Interleaved variations mean a page can overshoot the budget
-					// mid-page. Slicing per page is equivalent to the old
-					// accumulate-then-slice: slicing a concatenation at N is slicing the
-					// last contributing page.
-					$remaining = $max_rows - $count;
-					if ( count( $rows ) > $remaining ) {
-						$rows = array_slice( $rows, 0, $remaining );
+				$wc_products = [];
+				foreach ( $chunk as $id ) {
+					$wc_product = wc_get_product( $id );
+					if ( $wc_product ) {
+						$wc_products[] = $wc_product;
 					}
-
-					$count += count( $rows );
-
-					if ( ! empty( $rows ) ) {
-						$consumer( $rows );
-					}
-				} finally {
-					unset( $rows );
-					Product_Helper::flush_runtime_cache();
-
-					/**
-					 * Fires after each export chunk has been consumed and released.
-					 *
-					 * Extensions (Pro) use this to drop their own request-local caches —
-					 * ACF, for instance, retains every field value it reads for the whole
-					 * request, which would otherwise grow with rows × fields.
-					 */
-					do_action( 'wcabe_g2_export_after_chunk' );
 				}
 
-				$page++;
-			} while ( $count < $max_rows && $page <= $total_pages );
-		} finally {
-			remove_filter( 'wcabe_g2_compute_variation_total', $suppress_variation_total, 999 );
+				$rows = empty( $wc_products )
+					? []
+					: $this->format_products_page( $wc_products, $include_variations, $filters );
+
+				// Interleaved variations mean a chunk can overshoot the budget
+				// mid-chunk. Slicing per chunk is equivalent to the old
+				// accumulate-then-slice: slicing a concatenation at N is slicing the
+				// last contributing chunk.
+				$remaining = $max_rows - $count;
+				if ( count( $rows ) > $remaining ) {
+					$rows = array_slice( $rows, 0, $remaining );
+				}
+
+				$count += count( $rows );
+
+				if ( ! empty( $rows ) ) {
+					$consumer( $rows );
+				}
+			} finally {
+				// Drop the chunk's object graph BEFORE the cache flush — flushing the
+				// runtime cache does not release references this scope still holds.
+				unset( $wc_products, $wc_product, $rows );
+				Product_Helper::flush_runtime_cache();
+
+				/**
+				 * Fires after each export chunk has been consumed and released.
+				 *
+				 * Extensions (Pro) use this to drop their own request-local caches —
+				 * ACF, for instance, retains every field value it reads for the whole
+				 * request, which would otherwise grow with rows × fields.
+				 */
+				do_action( 'wcabe_g2_export_after_chunk' );
+			}
+
+			if ( $count >= $max_rows ) {
+				break;
+			}
 		}
 
 		return $count;
+	}
+
+	/**
+	 * The ids of every product matching $filters, in the requested sort order,
+	 * capped at $limit — the export stream's one-shot catalogue selection.
+	 *
+	 * Delegates to get_products_wc_crud() in ids mode so the filter semantics are
+	 * identical to the grid's paginated query (include_variations is load-bearing
+	 * there: stock_qty and search_description filters behave differently).
+	 *
+	 * @param array  $filters
+	 * @param bool   $include_variations
+	 * @param string $orderby
+	 * @param string $order
+	 * @param int    $limit
+	 * @return int[]
+	 */
+	private function get_matching_product_ids(
+		array $filters,
+		bool $include_variations,
+		string $orderby,
+		string $order,
+		int $limit
+	): array {
+		$result = $this->get_products_wc_crud(
+			1,
+			$limit,
+			$filters,
+			$include_variations,
+			self::QUERY_MODE_IDS,
+			$orderby,
+			$order
+		);
+		return array_values( array_unique( array_filter( array_map( 'absint', $result['products'] ) ) ) );
 	}
 
 	/**
@@ -872,6 +1156,42 @@ class Product_Service {
 	}
 
 	/**
+	 * True while this request's outermost batch_update() owns an armed
+	 * wp_defer_term_counting( true ) whose flush has not yet succeeded. Read by
+	 * the shutdown safety net below: unlike WC's ProductTransientsDeferrer
+	 * (which flushes from its own shutdown hook at priority 0), core's
+	 * wp_defer_term_counting() queues counts in a static with NO shutdown
+	 * flush — so a mid-batch fatal (e.g. max_execution_time on a large chunk)
+	 * that skips batch_update()'s finally would strand the queue and leave
+	 * every term written by the already-committed items with a stale count (a
+	 * previously-empty category stays count=0 and hidden on the storefront).
+	 *
+	 * @var bool
+	 */
+	private static bool $term_count_flush_pending = false;
+
+	/**
+	 * Shutdown safety net for the deferred term-count queue armed in
+	 * batch_update(). No-ops on every normal request (the finally clears the
+	 * flag after a successful flush); it only ever acts when the batch loop
+	 * died fatally before its finally ran, or when the in-request flush threw
+	 * (wp_update_term_count() unsets each taxonomy's queue entry as it is
+	 * processed, so a retry flushes only the unprocessed remainder — safe).
+	 * Public only so add_action can invoke it; not an extension point.
+	 */
+	public static function flush_stranded_term_counts(): void {
+		if ( ! self::$term_count_flush_pending ) {
+			return;
+		}
+		self::$term_count_flush_pending = false;
+		try {
+			wp_defer_term_counting( false );
+		} catch ( \Throwable $t ) {
+			self::log_teardown_failure( 'shutdown term-count flush', $t );
+		}
+	}
+
+	/**
 	 * Batch update products.
 	 *
 	 * @param array $items   Array of [ 'id' => int, 'changes' => array ].
@@ -910,133 +1230,219 @@ class Product_Service {
 			_prime_post_caches( array_unique( $prime_ids ), true, true );
 		}
 
-		foreach ( $items as $item ) {
-			$id      = absint( $item['id'] ?? 0 );
-			$changes = $item['changes'] ?? [];
-
-			if ( ! $id ) {
-				$results[] = [
-					'id'      => $id,
-					'success' => false,
-					'errors'  => [
-						[ 'field' => '_general', 'value' => null, 'message' => __( 'Invalid product ID.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ) ],
-					],
-				];
-				continue;
-			}
-
-			// Opaque, unique per save cycle. Generated before anything can fail so the
-			// finally below always has a token to tear down with — even on paths that
-			// never armed anything (finish_cycle() no-ops on an unknown token).
-			$save_token = uniqid( 'wcabe_save_', true );
-
+		// Per-chunk write-amplification guards (issue #196). Without them, every
+		// $product->save() below deletes the four global product transients (plus the
+		// product's own, and its parent's for variations) and recounts terms per
+		// wp_set_object_terms() call — N items pay the bookkeeping N (or 2N) times.
+		// Deferring coalesces that work to one flush after the loop.
+		//
+		// wp_defer_term_counting() is WordPress core — always available, no guard
+		// needed (WC's own REST batch controllers adopted the same pattern in 10.4).
+		// ProductTransientsDeferrer is WC-internal and newer than our WC 10.0 floor,
+		// so only IT is defensively guarded and no-ops gracefully on older WC.
+		//
+		// Deliberately NO parent-sync dedupe here: WC already coalesces variable-parent
+		// sync — wc_deferred_product_sync() enqueues and WC_Post_Data::do_deferred_product_sync()
+		// flushes deduplicated at shutdown priority 10, AFTER the transients deferrer's
+		// own shutdown safety-net at priority 0. Nothing below touches either hook or
+		// their ordering; do not "add" dedupe or reorder those flushes.
+		$transients_deferrer = null;
+		if ( function_exists( 'wc_get_container' )
+			&& class_exists( \Automattic\WooCommerce\Internal\Caches\ProductTransientsDeferrer::class ) ) {
 			try {
-				$product = wc_get_product( $id );
+				$transients_deferrer = wc_get_container()->get( \Automattic\WooCommerce\Internal\Caches\ProductTransientsDeferrer::class );
+				$transients_deferrer->start_deferring();
+			} catch ( \Throwable $t ) {
+				$transients_deferrer = null; // Container refused — plain per-item behavior.
+			}
+		}
+		$already_deferred = wp_defer_term_counting();
+		wp_defer_term_counting( true );
+		if ( ! $already_deferred ) {
+			// We armed the OUTERMOST deferral, so we own the flush — and core
+			// gives it no shutdown net of its own. Arm ours (priority 0 to
+			// mirror WC's transients deferrer and run before WC's deferred
+			// product sync at 10) so a mid-batch fatal cannot strand the queue.
+			// Registration is keyed on has_action, not a static guard: statics
+			// outlive WP_UnitTestCase's per-test hook restoration, and a stale
+			// guard would silently leave the net unregistered.
+			self::$term_count_flush_pending = true;
+			if ( false === has_action( 'shutdown', [ self::class, 'flush_stranded_term_counts' ] ) ) {
+				add_action( 'shutdown', [ self::class, 'flush_stranded_term_counts' ], 0 );
+			}
+		}
 
-				if ( ! $product ) {
+		try {
+			foreach ( $items as $item ) {
+				$id      = absint( $item['id'] ?? 0 );
+				$changes = $item['changes'] ?? [];
+
+				if ( ! $id ) {
 					$results[] = [
 						'id'      => $id,
 						'success' => false,
 						'errors'  => [
-							[ 'field' => '_general', 'value' => null, 'message' => __( 'Product not found.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ) ],
+							[ 'field' => '_general', 'value' => null, 'message' => __( 'Invalid product ID.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ) ],
 						],
 					];
 					continue;
 				}
 
-				$type = $product->get_type();
+				// Opaque, unique per save cycle. Generated before anything can fail so the
+				// finally below always has a token to tear down with — even on paths that
+				// never armed anything (finish_cycle() no-ops on an unknown token).
+				$save_token = uniqid( 'wcabe_save_', true );
 
-				// Validate all changes before applying any.
-				$validation        = $this->validate_item( $product, $changes );
-				$allowed_fields    = $validation['allowed_fields'];
-				$validation_errors = $validation['errors'];
-				if ( ! empty( $validation_errors ) ) {
-					$results[] = [
-						'id'      => $id,
-						'success' => false,
-						'errors'  => $validation_errors,
-					];
-					continue;
-				}
+				try {
+					$product = wc_get_product( $id );
 
-				$warnings = [];
-
-				foreach ( $changes as $field => $value ) {
-					if ( ! in_array( $field, $allowed_fields, true ) ) {
-						$warnings[] = sprintf(
-							/* translators: 1: field name, 2: product type */
-							__( 'Field "%1$s" is not editable for %2$s products.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-							$field,
-							$type
-						);
+					if ( ! $product ) {
+						$results[] = [
+							'id'      => $id,
+							'success' => false,
+							'errors'  => [
+								[ 'field' => '_general', 'value' => null, 'message' => __( 'Product not found.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ) ],
+							],
+						];
 						continue;
 					}
 
-					$this->apply_field_change( $product, $field, $value, $type );
+					$type = $product->get_type();
+
+					// Validate all changes before applying any.
+					$validation        = $this->validate_item( $product, $changes );
+					$allowed_fields    = $validation['allowed_fields'];
+					$validation_errors = $validation['errors'];
+					if ( ! empty( $validation_errors ) ) {
+						$results[] = [
+							'id'      => $id,
+							'success' => false,
+							'errors'  => $validation_errors,
+						];
+						continue;
+					}
+
+					$warnings = [];
+
+					foreach ( $changes as $field => $value ) {
+						if ( ! in_array( $field, $allowed_fields, true ) ) {
+							$warnings[] = sprintf(
+								/* translators: 1: field name, 2: product type */
+								__( 'Field "%1$s" is not editable for %2$s products.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+								$field,
+								$type
+							);
+							continue;
+						}
+
+						$this->apply_field_change( $product, $field, $value, $type );
+					}
+
+					// Pre-save snapshot, read before any listener can mutate the post. Passed to
+					// the after-seam so listeners get the same $post_before WordPress hands to
+					// wp_after_insert_post(). Post caches were primed for the whole batch above,
+					// so this is a cache read, not a query.
+					$post_before = get_post( $id );
+
+					do_action( 'wcabe_g2_before_product_save', $product, $changes, $allowed_fields, $context, $save_token );
+
+					$product->save();
+
+					// THE WRITE HAS COMMITTED. Everything below is notification, and notification
+					// must never be able to report a committed write as failed — the client would
+					// surface it as an error and re-send rows that were in fact written.
+					//
+					// \Throwable, not \Exception: this seam wakes arbitrary third-party code (its
+					// whole purpose is firing save_post for sync plugins), and the enclosing
+					// catch below only takes \Exception — a listener raising Error/TypeError would
+					// escape batch_update() entirely and 500 the request. Same rule, and the same
+					// reasoning, as the formatting phase below.
+					try {
+						do_action( 'wcabe_g2_after_product_save', $product, $changes, $context, $post_before, $save_token );
+					} catch ( \Throwable $t ) {
+						$warnings[] = sprintf(
+							/* translators: %s: error message from the third-party callback */
+							__( 'The product was saved, but another plugin errored while being notified: %s', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+							$t->getMessage()
+						);
+					}
+
+					$result = [
+						'id'      => $id,
+						'success' => true,
+						'data'    => null, // Filled in phase 2 below.
+					];
+
+					if ( ! empty( $warnings ) ) {
+						$result['warnings'] = $warnings;
+					}
+
+					$results[] = $result;
+
+					// Retain the saved object AND its slot in $results, so phase 2 can write
+					// each formatted row back in place and the response order is preserved.
+					$saved[ array_key_last( $results ) ] = $product;
+
+				} catch ( \Exception $e ) {
+					$results[] = [
+						'id'      => $id,
+						'success' => false,
+						'errors'  => [
+							[ 'field' => '_general', 'value' => null, 'message' => $e->getMessage() ],
+						],
+					];
+				} finally {
+					// Unconditional teardown for this cycle — runs on every exit path, including
+					// the `continue`s above (validation failure, product not found) and any
+					// exception. Deliberately a direct static call and NOT a do_action: a public
+					// teardown hook would let a third-party Throwable escape this finally and
+					// override an already-successful result, re-opening the exact failure mode
+					// the after-seam's Throwable isolation just closed. Teardown is an internal
+					// lifecycle detail, not an extension point.
+					WP_Save_Hooks_Handler::finish_cycle( $save_token );
 				}
-
-				// Pre-save snapshot, read before any listener can mutate the post. Passed to
-				// the after-seam so listeners get the same $post_before WordPress hands to
-				// wp_after_insert_post(). Post caches were primed for the whole batch above,
-				// so this is a cache read, not a query.
-				$post_before = get_post( $id );
-
-				do_action( 'wcabe_g2_before_product_save', $product, $changes, $allowed_fields, $context, $save_token );
-
-				$product->save();
-
-				// THE WRITE HAS COMMITTED. Everything below is notification, and notification
-				// must never be able to report a committed write as failed — the client would
-				// surface it as an error and re-send rows that were in fact written.
-				//
-				// \Throwable, not \Exception: this seam wakes arbitrary third-party code (its
-				// whole purpose is firing save_post for sync plugins), and the enclosing
-				// catch below only takes \Exception — a listener raising Error/TypeError would
-				// escape batch_update() entirely and 500 the request. Same rule, and the same
-				// reasoning, as the formatting phase below.
+			}
+		} finally {
+			// EVERY WRITE ABOVE HAS COMMITTED — teardown is bookkeeping and must never
+			// turn a committed batch into a failed request (same guarantee as the
+			// after-save seam above). Both flushes wake third-party code: the term flush
+			// runs taxonomy update_count callbacks; the transient flush fires the public
+			// woocommerce_delete_product_transients action per product. Each teardown op
+			// is therefore INDEPENDENTLY Throwable-isolated — a throw in one must not
+			// skip the other, and neither may escape into Phase 2 / the response.
+			//
+			// Restoring the INCOMING deferral state (not hardcoding false/stop) keeps
+			// nesting safe: when this method owns the outermost scope (the normal REST
+			// case) the restore IS the flush, so Phase 2 formats against flushed state;
+			// under a pre-existing outer deferral only the outer state is restored and
+			// the flush belongs to the outer owner.
+			try {
+				wp_defer_term_counting( $already_deferred ); // false → flushes deferred counts now.
+				// Disarm the shutdown net only when THIS call owned the flush (a
+				// nested batch_update() restores true and must not disarm the outer
+				// owner's net), and only AFTER a successful flush: on a throw the
+				// flag stays set, and the net retries the unprocessed remainder at
+				// shutdown (wp_update_term_count() unsets queue entries as it
+				// processes them, so the retry cannot double-count).
+				if ( ! $already_deferred ) {
+					self::$term_count_flush_pending = false;
+				}
+			} catch ( \Throwable $t ) {
+				// Swallowed: the shutdown net attempts the remainder; worst case is
+				// stale term counts until the next term write.
+				self::log_teardown_failure( 'deferred term-count flush', $t );
+			}
+			if ( $transients_deferrer ) {
 				try {
-					do_action( 'wcabe_g2_after_product_save', $product, $changes, $context, $post_before, $save_token );
+					$transients_deferrer->stop_deferring(); // Nesting-safe; flushes deferred deletions.
 				} catch ( \Throwable $t ) {
-					$warnings[] = sprintf(
-						/* translators: %s: error message from the third-party callback */
-						__( 'The product was saved, but another plugin errored while being notified: %s', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-						$t->getMessage()
-					);
+					// Swallowed — and NOT retried: WC's deferrer removes its shutdown hook
+					// and clears the queued IDs BEFORE flushing, so a throw mid-flush loses
+					// the queue permanently. Consequence is stale product transients
+					// (price/onsale caches) until the next save of the affected products;
+					// logged so support can spot it.
+					self::log_teardown_failure( 'deferred transient flush', $t );
 				}
-
-				$result = [
-					'id'      => $id,
-					'success' => true,
-					'data'    => null, // Filled in phase 2 below.
-				];
-
-				if ( ! empty( $warnings ) ) {
-					$result['warnings'] = $warnings;
-				}
-
-				$results[] = $result;
-
-				// Retain the saved object AND its slot in $results, so phase 2 can write
-				// each formatted row back in place and the response order is preserved.
-				$saved[ array_key_last( $results ) ] = $product;
-
-			} catch ( \Exception $e ) {
-				$results[] = [
-					'id'      => $id,
-					'success' => false,
-					'errors'  => [
-						[ 'field' => '_general', 'value' => null, 'message' => $e->getMessage() ],
-					],
-				];
-			} finally {
-				// Unconditional teardown for this cycle — runs on every exit path, including
-				// the `continue`s above (validation failure, product not found) and any
-				// exception. Deliberately a direct static call and NOT a do_action: a public
-				// teardown hook would let a third-party Throwable escape this finally and
-				// override an already-successful result, re-opening the exact failure mode
-				// the after-seam's Throwable isolation just closed. Teardown is an internal
-				// lifecycle detail, not an extension point.
-				WP_Save_Hooks_Handler::finish_cycle( $save_token );
 			}
 		}
 
@@ -1114,6 +1520,24 @@ class Product_Service {
 		}
 
 		return $results;
+	}
+
+	/**
+	 * Best-effort logging for batch_update()'s deferral teardown.
+	 *
+	 * The never-escape guarantee on the teardown must hold even when a custom
+	 * `woocommerce_logging_class` logger itself throws — logging a failure must
+	 * never become the failure.
+	 *
+	 * @param string     $what Human-readable name of the teardown operation.
+	 * @param \Throwable $t    The swallowed teardown error.
+	 */
+	private static function log_teardown_failure( string $what, \Throwable $t ): void {
+		try {
+			wc_get_logger()->warning( "WCABE batch save: {$what} failed: " . $t->getMessage(), [ 'source' => 'wcabe-g2' ] );
+		} catch ( \Throwable $ignored ) { // phpcs:ignore Generic.CodeAnalysis.EmptyStatement.DetectedCatch
+			// Logging is best-effort — a throwing custom logger must not break the response.
+		}
 	}
 
 	/**
@@ -1514,6 +1938,49 @@ class Product_Service {
 						];
 					}
 				}
+			} elseif ( 'slug' === $field ) {
+				// Same shape as shipping_class above: the wire value must be a STRING and
+				// only the exact empty string '' means "clear" (WP then regenerates the
+				// slug from the title on published products and leaves drafts blank). A
+				// non-string (null, false, an array) is invalid input, not an implicit
+				// clear, and so is a non-empty string that sanitize_title() reduces to ''
+				// (junk like '!!!') — either would silently regenerate the permalink.
+				// '0' is the third trap: its characters are URL-safe, but wp_insert_post()
+				// tests empty( $post_name ) and PHP treats '0' as empty, so it would be
+				// regenerated (published) or blanked (draft) instead of stored.
+				// Length is the fourth: sanitize_title() cuts the encoded form at
+				// SLUG_MAX_BYTES without a word, and the batch re-read would then report
+				// the shortened value as a success (#212). slug_exceeds_wp_limit()
+				// observes the real 'sanitize_title' chain, so it is exact on this
+				// install — third-party slug filters included — rather than a guess.
+				if ( ! is_string( $value ) ) {
+					$errors[] = [
+						'field'   => $field,
+						'value'   => $value,
+						'message' => __( 'Slug must be a string.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+					];
+				} elseif ( '' !== $value ) {
+					$sanitized = sanitize_title( $value );
+					if ( '' === $sanitized ) {
+						$errors[] = [
+							'field'   => $field,
+							'value'   => $value,
+							'message' => __( 'Slug must contain at least one URL-safe character.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						];
+					} elseif ( '0' === $sanitized ) {
+						$errors[] = [
+							'field'   => $field,
+							'value'   => $value,
+							'message' => __( 'Slug cannot be "0".', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						];
+					} elseif ( self::slug_exceeds_wp_limit( $value ) ) {
+						$errors[] = [
+							'field'   => $field,
+							'value'   => $value,
+							'message' => __( 'Slug is too long after URL encoding. Shorten it and try again.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						];
+					}
+				}
 			}
 		}
 
@@ -1537,6 +2004,22 @@ class Product_Service {
 
 			case 'sku':
 				$product->set_sku( sanitize_text_field( (string) $value ) );
+				break;
+
+			case 'slug':
+				// sanitize_title(), not sanitize_text_field(): it is what wp_insert_post()
+				// will apply anyway, so an already-canonical value is a set_prop() no-op
+				// and never enters $changes. '' follows WP's empty-post_name rule —
+				// regenerated from the title on published products, kept empty on
+				// draft/pending. Uniqueness (-2, -3…) is WP's wp_unique_post_slug() and
+				// applies to PUBLISHED products only — wp_unique_post_slug() returns early
+				// for draft/pending, so drafts can hold duplicate slugs until publish, as
+				// in WP's own editor. The batch response re-reads the product, so the
+				// client receives the STORED slug (urldecoded by Product_Helper) rather
+				// than an echo of its input. validate_changes() has already rejected
+				// non-strings, values that sanitize to '' or '0', and values whose
+				// encoded form sanitize_title() would silently cut at SLUG_MAX_BYTES.
+				$product->set_slug( sanitize_title( (string) $value ) );
 				break;
 
 			case 'button_text':
@@ -1965,10 +2448,12 @@ class Product_Service {
 	 * @param int   $per_page
 	 * @param array $filters Optional filter criteria.
 	 * @param bool  $include_variations Whether variations will be interleaved (affects meta_query behavior).
-	 * @param bool   $ids_only_all_variable When true, override pagination/type to fetch ALL matching
-	 *                                      variable parent IDs (unbounded, fields=ids). Used by the
-	 *                                      variation-total helper; products array in this mode is int[].
-	 * @param string $orderby Sort column: 'id' (default) or 'menu_order'.
+	 * @param string $mode    One of the QUERY_MODE_* constants. In the two ids modes the
+	 *                        products array is int[]; QUERY_MODE_IDS caps the list at
+	 *                        $per_page and keeps the sort, QUERY_MODE_IDS_ALL_VARIABLE is
+	 *                        unbounded, unsorted, and composes the type filter with the
+	 *                        variable types.
+	 * @param string $orderby Sort column: 'id' (default) or any key of get_sort_specs().
 	 * @param string $order   Sort direction: 'asc' or 'desc' (default).
 	 * @return array{ products: \WC_Product[]|int[], total: int, total_pages: int }
 	 */
@@ -1977,16 +2462,22 @@ class Product_Service {
 		int $per_page,
 		array $filters = [],
 		bool $include_variations = false,
-		bool $ids_only_all_variable = false,
+		string $mode = self::QUERY_MODE_PAGE,
 		string $orderby = 'id',
 		string $order = 'desc'
 	): array {
-		// Map the whitelisted orderby to a WC/WP_Query-supported value. 'menu_order'
-		// passes through to WP_Query natively; append ID as a stable tiebreaker so
-		// pagination is deterministic when rows share a menu_order (the default 0) —
-		// WP_Query parses the space-separated form into "menu_order <dir>, ID <dir>".
-		// Anything else falls back to ID.
-		$wc_orderby = ( 'menu_order' === $orderby ) ? 'menu_order ID' : 'ID';
+		$ids_only_all_variable = ( self::QUERY_MODE_IDS_ALL_VARIABLE === $mode );
+
+		// Every non-default sort is applied by build_sort_clauses() below, which
+		// REPLACES the ORDER BY clause wholesale through posts_clauses. WP_Query's own
+		// orderby therefore stays 'ID' as a harmless placeholder: neither
+		// wc_get_products nor WP_Query supports most of the sortable columns (price,
+		// SKU, postmeta, taxonomy terms — they would silently fall back to
+		// post_date), and routing the few it does support (title, menu_order, dates)
+		// through the same builder keeps blank-last handling and the ID tiebreaker
+		// identical for every column. The default sort (id desc) registers no
+		// callback, so the unsorted page query is untouched.
+		$wc_orderby = 'ID';
 		$wc_order   = ( 'asc' === strtolower( $order ) ) ? 'ASC' : 'DESC';
 
 		// A shipping_class param that survived REST sanitisation as nothing at all
@@ -2014,6 +2505,17 @@ class Product_Service {
 		// rather than overwriting it — when the user's type filter excludes
 		// 'variable' (e.g. type=['simple']), no variable parents can match, so
 		// early-return empty. All other filter hooks below still run.
+		// One-shot catalogue selection for the export stream: the matching ids in
+		// sort order, capped at $per_page. paginate=false makes WC set no_found_rows,
+		// so the sort runs once as a plain ORDER BY … LIMIT, never under
+		// SQL_CALC_FOUND_ROWS. Every filter hook below still runs unchanged.
+		if ( self::QUERY_MODE_IDS === $mode ) {
+			$args['page']     = 1;
+			$args['limit']    = max( 1, $per_page );
+			$args['paginate'] = false;
+			$args['return']   = 'ids';
+		}
+
 		if ( $ids_only_all_variable ) {
 			$args['limit']    = -1;
 			$args['paginate'] = false;
@@ -2222,15 +2724,24 @@ class Product_Service {
 
 		$has_price_filter = isset( $args['wcabe_price_min'] ) || isset( $args['wcabe_price_max'] );
 
-		// Attribute filters — Free feature (no Pro gate).
+		// Attribute filters — Free feature (no Pro gate). This is the PARENT-level
+		// match (a variable parent carries every variation term). With variations
+		// included, interleave_variations() → variation_matches_filters() then
+		// narrows children on the axes the parent uses for variations (#202).
 		$attribute_tax_queries = [];
 		if ( ! empty( $filters['attribute_filter'] ) ) {
 			foreach ( $filters['attribute_filter'] as $tax_slug => $term_ids ) {
+				// taxonomy_exists() on the RAW name is the allowlist. WC registers
+				// non-Latin attribute names verbatim (wc_sanitize_taxonomy_name()
+				// urldecodes, so "Цвет" is `pa_цвет`); sanitize_key() would strip
+				// that to `pa_`, a name that never exists. Same rule as
+				// resolve_attribute_filter_slugs() so both halves agree.
+				$tax_slug = (string) $tax_slug;
 				if ( ! taxonomy_exists( $tax_slug ) ) {
 					continue;
 				}
 				$attribute_tax_queries[] = [
-					'taxonomy'         => sanitize_key( $tax_slug ),
+					'taxonomy'         => $tax_slug,
 					'field'            => 'term_id',
 					'terms'            => array_map( 'absint', $term_ids ),
 					'include_children' => false,
@@ -2513,9 +3024,11 @@ class Product_Service {
 			}
 
 			// Manage stock filter via _manage_stock meta.
-			// Note: matches the literal _manage_stock value on each post. Variable parents with
-			// manage_stock=no won't match even if their individual variations manage stock.
-			if ( ! empty( $query_vars['wcabe_manage_stock'] ) ) {
+			// Matches the literal _manage_stock value on each post, which is the whole
+			// story with variations off. When include_variations is true this is handled
+			// by the combined posts_where hook below instead, so a variable parent can
+			// surface through a child variation whose (inherited) value matches (#207).
+			if ( ! empty( $query_vars['wcabe_manage_stock'] ) && ! $include_variations ) {
 				if ( ! isset( $wp_query_args['meta_query'] ) ) {
 					$wp_query_args['meta_query'] = [];
 				}
@@ -2526,8 +3039,9 @@ class Product_Service {
 				];
 			}
 
-			// Backorders filter via _backorders meta.
-			if ( ! empty( $query_vars['wcabe_backorders'] ) ) {
+			// Backorders filter via _backorders meta. Same split as manage stock: with
+			// include_variations on, the combined posts_where hook below owns it (#207).
+			if ( ! empty( $query_vars['wcabe_backorders'] ) && ! $include_variations ) {
 				if ( ! isset( $wp_query_args['meta_query'] ) ) {
 					$wp_query_args['meta_query'] = [];
 				}
@@ -2743,11 +3257,19 @@ class Product_Service {
 			// inside ours. Unscoped, those queries would inherit our WHERE; and because
 			// the JOIN is added only once (the strpos guard), a nested query could even
 			// receive the WHERE WITHOUT the JOIN and hard-fail on an unknown column.
-			// So both callbacks below bail unless the query carries our private marker,
-			// which this callback stamps onto our own query only. Same guard shape as
-			// search_products() / REF_SEARCH_QUERY_VAR.
-			$product_url_marker_callback = static function ( array $wp_query_args ): array {
-				$wp_query_args[ self::PRODUCT_URL_QUERY_VAR ] = true;
+			// So both callbacks below bail unless the query carries our private marker.
+			// The marker filter itself also fires for every wc_get_products() call while
+			// registered, so it only stamps queries whose ORIGINATING query vars carry
+			// our sentinel (set on $args below; WC_Object_Query keeps unknown args via
+			// wp_parse_args and hands them to this filter as its second parameter) —
+			// a nested Woo product query never gets stamped. Same guard shape as the
+			// SORT_QUERY_VAR marker.
+			$args[ self::PRODUCT_URL_QUERY_VAR ] = true;
+
+			$product_url_marker_callback = static function ( array $wp_query_args, array $query_vars ): array {
+				if ( ! empty( $query_vars[ self::PRODUCT_URL_QUERY_VAR ] ) ) {
+					$wp_query_args[ self::PRODUCT_URL_QUERY_VAR ] = true;
+				}
 				return $wp_query_args;
 			};
 
@@ -2826,9 +3348,10 @@ class Product_Service {
 			};
 		}
 
-		// ── Combined variation-aware filtering: COGS, menu order, sale dates, image date ──
+		// ── Combined variation-aware filtering: COGS, menu order, sale dates, image date,
+		//    manage stock, backorders ──
 		//
-		// ONE callback pair covers all four deliberately. Each of them can surface a
+		// ONE callback pair covers all six deliberately. Each of them can surface a
 		// variable parent either on its OWN value or through a child variation, and
 		// emitting them as separate `( own_i OR child_i )` clauses would let *different*
 		// siblings satisfy different filters — surfacing a parent whose children are
@@ -2846,22 +3369,46 @@ class Product_Service {
 		// shape collapses to that filter's previous `( own OR child )` clause, so
 		// single-filter behaviour is unchanged.
 		//
-		// SCOPE: these four filters only. Price, stock status, stock quantity, manage
-		// stock, backorders, SKU search and description search surface parents through
-		// other mechanisms (meta_query, the OR-NULL stock posts_where above, IN
-		// subqueries below) and are NOT folded in — a filter from this group combined
-		// with one of those can still produce an empty parent row. Known and accepted;
-		// folding the rest in is tracked separately.
+		// SCOPE: these six filters only. Price, stock status, stock quantity, SKU
+		// search and description search surface parents through other mechanisms
+		// (meta_query, the OR-NULL stock posts_where above, IN subqueries below) and
+		// are NOT folded in — a filter from this group combined with one of those can
+		// still produce an empty parent row. Known and accepted; folding the rest in
+		// is tracked separately.
+		//
+		// The child predicates themselves live in build_variation_child_predicates()
+		// ('surface' mode here), shared with the candidate query that pre-narrows
+		// which children get hydrated (narrow_children_by_sql(), #218). That query
+		// additionally narrows by stock status and stock quantity — as a pre-filter
+		// only; it never changes which parents this callback surfaces.
 		//
 		// The child status list matches WC get_children() (publish/private only) so a
 		// parent never surfaces via a variation that won't render. The child branch is
 		// gated on the parent being variable — a variable->simple type conversion can
 		// leave published variation posts behind, and a stale child must not surface
 		// its now-simple parent (interleaving only narrows children of variable
-		// parents, so such a false positive is uncorrectable downstream). COGS and
-		// sale dates participate only when include_variations is on; with it off they
-		// stay on their meta_query paths and never reach this callback, so with
-		// variations off only menu order and image date are emitted here.
+		// parents, so such a false positive is uncorrectable downstream). COGS, sale
+		// dates, manage stock and backorders participate only when include_variations
+		// is on; with it off they stay on their meta_query paths and never reach this
+		// callback, so with variations off only menu order and image date are emitted
+		// here.
+		//
+		// Manage stock / backorders child predicates use the value WooCommerce REPORTS
+		// for a variation, not the value it stores, because variation_matches_filters()
+		// (the PHP narrowing that runs afterwards) compares the reported value — and
+		// the two differ through inheritance (WC_Product_Variation::get_manage_stock()
+		// / get_backorders()):
+		//
+		//   effective manage_stock(child) = child manages OR parent manages ? yes : no
+		//   effective backorders(child)   = child does not manage AND parent manages
+		//                                     ? parent _backorders : child _backorders
+		//
+		// Missing meta is deliberately asymmetric: a missing _manage_stock row reads as
+		// '' → wc_string_to_bool → false, so it coalesces to 'no' inside the inheritance
+		// test (hence the LEFT joins on the child side); a missing _backorders row reads
+		// as '' and never equals a selected value, so it stays NULL and never matches.
+		// The OWN predicates never coalesce: a product with no row must behave the same
+		// as on the variation-off meta_query path, which requires a real row (#207).
 		$combined_join_callback  = null;
 		$combined_where_callback = null;
 
@@ -2885,8 +3432,13 @@ class Product_Service {
 		$use_sale  = $include_variations && $has_sale_date_filter;
 		$use_menu  = ( null !== $menu_order_min || null !== $menu_order_max );
 		$use_image = ( null !== $image_date_min || null !== $image_date_max );
+		$use_ms    = $include_variations && $has_manage_stock_filter;
+		$use_bk    = $include_variations && $has_backorders_filter;
 
-		if ( $use_cogs || $use_sale || $use_menu || $use_image ) {
+		$manage_stock_values = $use_ms ? array_values( array_map( 'strval', (array) $args['wcabe_manage_stock'] ) ) : [];
+		$backorders_values   = $use_bk ? array_values( array_map( 'strval', (array) $args['wcabe_backorders'] ) ) : [];
+
+		if ( $use_cogs || $use_sale || $use_menu || $use_image || $use_ms || $use_bk ) {
 			global $wpdb;
 
 			// Active sale ranges (either or both of from/to may be filtered).
@@ -2914,12 +3466,22 @@ class Product_Service {
 				)
 			);
 
-			// Only COGS, sale dates and image date need parent-side joins; menu_order
-			// reads a native wp_posts column.
-			if ( $use_cogs || $use_sale || $use_image ) {
-				$combined_join_callback = function ( string $join ) use ( $wpdb, $use_cogs, $use_image, $sale_predicates ): string {
+			// Only COGS, sale dates, image date, manage stock and backorders need
+			// parent-side joins; menu_order reads a native wp_posts column.
+			if ( $use_cogs || $use_sale || $use_image || $use_ms || $use_bk ) {
+				$combined_join_callback = function ( string $join ) use ( $wpdb, $use_cogs, $use_image, $use_ms, $use_bk, $sale_predicates ): string {
 					if ( $use_cogs && strpos( $join, 'wcabe_cogs_meta' ) === false ) {
 						$join .= " LEFT JOIN {$wpdb->postmeta} AS wcabe_cogs_meta ON ( {$wpdb->posts}.ID = wcabe_cogs_meta.post_id AND wcabe_cogs_meta.meta_key = '_cogs_total_value' ) ";
+					}
+
+					// The parent's manage flag is needed for BOTH filters: backorders
+					// inherit from the parent only while the parent manages stock.
+					if ( ( $use_ms || $use_bk ) && strpos( $join, 'wcabe_ms_meta' ) === false ) {
+						$join .= " LEFT JOIN {$wpdb->postmeta} AS wcabe_ms_meta ON ( {$wpdb->posts}.ID = wcabe_ms_meta.post_id AND wcabe_ms_meta.meta_key = '_manage_stock' ) ";
+					}
+
+					if ( $use_bk && strpos( $join, 'wcabe_bk_meta' ) === false ) {
+						$join .= " LEFT JOIN {$wpdb->postmeta} AS wcabe_bk_meta ON ( {$wpdb->posts}.ID = wcabe_bk_meta.post_id AND wcabe_bk_meta.meta_key = '_backorders' ) ";
 					}
 
 					foreach ( $sale_predicates as $range ) {
@@ -2944,6 +3506,32 @@ class Product_Service {
 				};
 			}
 
+			// The child branch is built by build_variation_child_predicates() in
+			// 'surface' mode, from the SAME inputs the own-branch uses: the
+			// $args-derived value lists and the bounds resolved above. Keep this
+			// spec keyed on $args, not $filters — a wcabe_g2_get_products_args hook
+			// may legitimately change which PARENTS surface (#218 keeps that intact).
+			// stock_status / stock_qty are deliberately absent: they surface parents
+			// through their own mechanisms (see the SCOPE note) and only the
+			// candidate query (narrow_children_by_sql()) narrows children by them.
+			// The builder reads every axis through `! empty( $spec[...] )`, so an
+			// absent key and a null one are the same thing.
+			$surface_spec = [
+				'cogs'         => $use_cogs ? [ 'min' => $cogs_min, 'max' => $cogs_max ] : null,
+				'menu'         => $use_menu ? [ 'min' => $menu_order_min, 'max' => $menu_order_max ] : null,
+				'image'        => $use_image ? [ 'min' => $image_date_min, 'max' => $image_date_max ] : null,
+				'sale'         => $sale_predicates,
+				'manage_stock' => $use_ms ? $manage_stock_values : null,
+				'backorders'   => $use_bk ? $backorders_values : null,
+				// The EXISTS is correlated to the outer parent row, whose
+				// _manage_stock / _backorders rows the join callback above already
+				// attaches (wcabe_ms_meta whenever $use_ms || $use_bk, wcabe_bk_meta
+				// whenever $use_bk — exactly when the builder needs each). Reuse them
+				// instead of re-joining the same rows once per child row scanned.
+				'parent_ms_col' => 'wcabe_ms_meta.meta_value',
+				'parent_bk_col' => 'wcabe_bk_meta.meta_value',
+			];
+
 			$combined_where_callback = function ( string $where ) use (
 				$wpdb,
 				$include_variations,
@@ -2951,63 +3539,42 @@ class Product_Service {
 				$use_sale,
 				$use_menu,
 				$use_image,
+				$use_ms,
+				$use_bk,
 				$sale_predicates,
 				$cogs_min,
 				$cogs_max,
 				$menu_order_min,
 				$menu_order_max,
 				$image_date_min,
-				$image_date_max
+				$image_date_max,
+				$manage_stock_values,
+				$backorders_values,
+				$surface_spec
 			): string {
-				// Bounded comparison in the three shapes prepare() needs. $expr and $ph
-				// are always this method's own literals, never request data.
-				$build_bound = function ( string $expr, $min, $max, string $ph ) use ( $wpdb ): string {
-					// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- $expr is a hardcoded column/CAST expression and $ph a hardcoded placeholder token (invisible to the sniff but expanded by prepare()); the bound values are passed through prepare().
-					if ( null !== $min && null !== $max ) {
-						return $wpdb->prepare( "( {$expr} BETWEEN {$ph} AND {$ph} )", $min, $max );
-					}
-					if ( null !== $min ) {
-						return $wpdb->prepare( "( {$expr} >= {$ph} )", $min );
-					}
-					return $wpdb->prepare( "( {$expr} <= {$ph} )", $max );
-					// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
-				};
-
 				$is_variable = $this->sql_is_variable_product();
 
-				$own_parts   = [];
-				$child_parts = [];
-				$child_joins = '';
+				$own_parts = [];
 
 				if ( $use_cogs ) {
-					$own_col       = 'wcabe_cogs_meta.meta_value';
-					$child_col     = 'wcabe_child_cogs.meta_value';
-					$child_joins  .= " INNER JOIN {$wpdb->postmeta} AS wcabe_child_cogs ON ( wcabe_child_cogs.post_id = c.ID AND wcabe_child_cogs.meta_key = '_cogs_total_value' ) ";
-					$own_parts[]   = "( {$own_col} <> '' AND " . $build_bound( "CAST( {$own_col} AS DECIMAL(10,2) )", $cogs_min, $cogs_max, '%f' ) . ' )';
-					$child_parts[] = "( {$child_col} <> '' AND " . $build_bound( "CAST( {$child_col} AS DECIMAL(10,2) )", $cogs_min, $cogs_max, '%f' ) . ' )';
+					$own_col     = 'wcabe_cogs_meta.meta_value';
+					$own_parts[] = "( {$own_col} <> '' AND " . self::sql_bound( $wpdb, "CAST( {$own_col} AS DECIMAL(10,2) )", $cogs_min, $cogs_max, '%f' ) . ' )';
 				}
 
 				if ( $use_menu ) {
-					$own_parts[]   = $build_bound( "{$wpdb->posts}.menu_order", $menu_order_min, $menu_order_max, '%d' );
-					$child_parts[] = $build_bound( 'c.menu_order', $menu_order_min, $menu_order_max, '%d' );
+					$own_parts[] = self::sql_bound( $wpdb, "{$wpdb->posts}.menu_order", $menu_order_min, $menu_order_max, '%d' );
 				}
 
 				if ( $use_image ) {
-					$child_joins  .= " INNER JOIN {$wpdb->postmeta} AS wcabe_child_img_meta ON ( wcabe_child_img_meta.post_id = c.ID AND wcabe_child_img_meta.meta_key = '_thumbnail_id' ) ";
-					$child_joins  .= " INNER JOIN {$wpdb->posts} AS wcabe_child_img ON ( wcabe_child_img.ID = CAST( wcabe_child_img_meta.meta_value AS UNSIGNED ) AND wcabe_child_img.post_type = 'attachment' ) ";
 					// A product with no image, a stale _thumbnail_id, or one pointing at
 					// a non-attachment leaves post_date NULL through the LEFT JOIN, and
 					// NULL fails every comparison — excluded, as intended.
-					$own_parts[]   = $build_bound( 'wcabe_img.post_date', $image_date_min, $image_date_max, '%s' );
-					$child_parts[] = $build_bound( 'wcabe_child_img.post_date', $image_date_min, $image_date_max, '%s' );
+					$own_parts[] = self::sql_bound( $wpdb, 'wcabe_img.post_date', $image_date_min, $image_date_max, '%s' );
 				}
 
 				foreach ( $sale_predicates as $range ) {
-					$parent_col    = "{$range['parent_alias']}.meta_value";
-					$child_col     = "{$range['child_alias']}.meta_value";
-					$child_joins  .= " INNER JOIN {$wpdb->postmeta} AS {$range['child_alias']} ON ( {$range['child_alias']}.post_id = c.ID AND {$range['child_alias']}.meta_key = '{$range['meta_key']}' ) ";
-					$own_parts[]   = "( {$parent_col} <> '' AND " . $build_bound( "CAST( {$parent_col} AS UNSIGNED )", $range['min'], $range['max'], '%d' ) . ' )';
-					$child_parts[] = "( {$child_col} <> '' AND " . $build_bound( "CAST( {$child_col} AS UNSIGNED )", $range['min'], $range['max'], '%d' ) . ' )';
+					$parent_col  = "{$range['parent_alias']}.meta_value";
+					$own_parts[] = "( {$parent_col} <> '' AND " . self::sql_bound( $wpdb, "CAST( {$parent_col} AS UNSIGNED )", $range['min'], $range['max'], '%d' ) . ' )';
 				}
 
 				if ( $use_sale ) {
@@ -3018,13 +3585,25 @@ class Product_Service {
 					$own_parts[] = "NOT {$is_variable}";
 				}
 
+				if ( $use_ms ) {
+					// Own: literal row value, no coalesce (see the header note).
+					$own_parts[] = self::sql_in( $wpdb, 'wcabe_ms_meta.meta_value', $manage_stock_values );
+				}
+
+				if ( $use_bk ) {
+					$own_parts[] = self::sql_in( $wpdb, 'wcabe_bk_meta.meta_value', $backorders_values );
+				}
+
 				$own = empty( $own_parts ) ? '' : '( ' . implode( ' AND ', $own_parts ) . ' )';
 
 				$child = '';
-				if ( $include_variations && ! empty( $child_parts ) ) {
-					$child = "( {$is_variable} AND EXISTS ( SELECT 1 FROM {$wpdb->posts} c{$child_joins}"
-						. " WHERE c.post_parent = {$wpdb->posts}.ID AND c.post_type = 'product_variation'"
-						. " AND c.post_status IN ( 'publish', 'private' ) AND " . implode( ' AND ', $child_parts ) . ' ) )';
+				if ( $include_variations ) {
+					$fragment = $this->build_variation_child_predicates( $surface_spec, 'surface' );
+					if ( ! empty( $fragment['parts'] ) ) {
+						$child = "( {$is_variable} AND EXISTS ( SELECT 1 FROM {$wpdb->posts} c{$fragment['joins']}"
+							. " WHERE c.post_parent = {$wpdb->posts}.ID AND c.post_type = 'product_variation'"
+							. " AND c.post_status IN ( 'publish', 'private' ) AND " . implode( ' AND ', $fragment['parts'] ) . ' ) )';
+					}
 				}
 
 				// Parenthesize so the OR cannot escape the query's other predicates.
@@ -3038,6 +3617,43 @@ class Product_Service {
 
 				return $where;
 			};
+		}
+
+		// Server-side (whole-catalogue) sort — one posts_clauses ORDER BY override for
+		// every sortable column, driven by the spec table in get_sort_specs(). Documented
+		// exception to the "no direct SQL" rule: WP_Query has no orderby for prices,
+		// SKUs, postmeta or taxonomy terms, and the price branch is WC's own mechanism
+		// (order_by_price_{asc,desc}_post_clauses in includes/class-wc-query.php).
+		$sort_clauses_callback = null;
+		$sort_marker_callback  = null;
+
+		$sort_spec = ( 'id' !== $orderby && ! $ids_only_all_variable )
+			? ( self::get_sort_specs()[ $orderby ] ?? null )
+			: null;
+
+		if ( null !== $sort_spec ) {
+			// posts_clauses fires on EVERY WP_Query for as long as it is registered —
+			// including any a third-party pre_get_posts listener spins up inside ours —
+			// and this callback REPLACES the ORDER BY wholesale, so unscoped it would
+			// silently reorder (and join a foreign table into) a nested query. Both
+			// callbacks below bail unless the query carries our private marker. The
+			// marker filter itself also fires for every wc_get_products() call while
+			// registered, so it only stamps queries whose ORIGINATING query vars carry
+			// our sentinel (set on $args here; WC_Object_Query keeps unknown args via
+			// wp_parse_args and hands them to this filter as its second parameter) —
+			// a nested Woo product query never gets stamped. Same guard shape as the
+			// PRODUCT_URL_QUERY_VAR marker (REF_SEARCH_QUERY_VAR is safe differently:
+			// search_products() stamps its own WP_Query args directly, no filter).
+			$args[ self::SORT_QUERY_VAR ] = true;
+
+			$sort_marker_callback = static function ( array $wp_query_args, array $query_vars ): array {
+				if ( ! empty( $query_vars[ self::SORT_QUERY_VAR ] ) ) {
+					$wp_query_args[ self::SORT_QUERY_VAR ] = true;
+				}
+				return $wp_query_args;
+			};
+
+			$sort_clauses_callback = self::build_sort_clauses( $sort_spec, 'ASC' === $wc_order );
 		}
 
 		if ( $needs_custom_query ) {
@@ -3056,7 +3672,7 @@ class Product_Service {
 
 		if ( $product_url_join_callback ) {
 			// Marker first — it must be on the query args before WP_Query is built.
-			add_filter( 'woocommerce_product_data_store_cpt_get_products_query', $product_url_marker_callback, 10, 1 );
+			add_filter( 'woocommerce_product_data_store_cpt_get_products_query', $product_url_marker_callback, 10, 2 );
 			add_filter( 'posts_join', $product_url_join_callback, 10, 2 );
 			add_filter( 'posts_where', $product_url_where_callback, 10, 2 );
 		}
@@ -3083,6 +3699,12 @@ class Product_Service {
 
 		if ( $id_where_callback ) {
 			add_filter( 'posts_where', $id_where_callback, 10, 1 );
+		}
+
+		if ( $sort_clauses_callback ) {
+			// Marker first — it must be on the query args before WP_Query is built.
+			add_filter( 'woocommerce_product_data_store_cpt_get_products_query', $sort_marker_callback, 10, 2 );
+			add_filter( 'posts_clauses', $sort_clauses_callback, 10, 2 );
 		}
 
 		try {
@@ -3125,10 +3747,14 @@ class Product_Service {
 			if ( $id_where_callback ) {
 				remove_filter( 'posts_where', $id_where_callback, 10 );
 			}
+			if ( $sort_clauses_callback ) {
+				remove_filter( 'woocommerce_product_data_store_cpt_get_products_query', $sort_marker_callback, 10 );
+				remove_filter( 'posts_clauses', $sort_clauses_callback, 10 );
+			}
 		}
 
-		if ( $ids_only_all_variable ) {
-			// wc_get_products returns a plain array of IDs in this mode (paginate=false, return=ids).
+		if ( self::QUERY_MODE_PAGE !== $mode ) {
+			// wc_get_products returns a plain array of IDs in the ids modes (paginate=false, return=ids).
 			return [
 				'products'    => is_array( $results ) ? $results : [],
 				'total'       => is_array( $results ) ? count( $results ) : 0,
@@ -3384,20 +4010,8 @@ class Product_Service {
 		global $wpdb;
 
 		// Covers third-party variable subclasses (variable-subscription, …), not
-		// just the native 'variable' slug (#137). Slugs come from registered
-		// product classes, not user input, but are escaped anyway.
-		$slugs_in = implode(
-			',',
-			array_map(
-				static fn( string $slug ): string => "'" . esc_sql( $slug ) . "'",
-				self::get_variable_product_types()
-			)
-		);
-
-		return "EXISTS ( SELECT 1 FROM {$wpdb->term_relationships} tr"
-			. " INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id"
-			. " INNER JOIN {$wpdb->terms} t ON t.term_id = tt.term_id"
-			. " WHERE tr.object_id = {$wpdb->posts}.ID AND tt.taxonomy = 'product_type' AND t.slug IN ( {$slugs_in} ) )";
+		// just the native 'variable' slug (#137).
+		return self::sql_has_product_type( $wpdb, self::get_variable_product_types() );
 	}
 
 	/**
@@ -3412,11 +4026,525 @@ class Product_Service {
 	private function sql_is_external_product(): string {
 		global $wpdb;
 
+		return self::sql_has_product_type( $wpdb, [ 'external' ] );
+	}
+
+	/**
+	 * SQL EXISTS expression: the current wp_posts row carries one of the given
+	 * product_type term slugs. Shared shape behind sql_is_variable_product() and
+	 * sql_is_external_product().
+	 *
+	 * @param \wpdb    $wpdb
+	 * @param string[] $slugs Term slugs (escaped here).
+	 * @return string
+	 */
+	private static function sql_has_product_type( \wpdb $wpdb, array $slugs ): string {
+		$slugs_in = self::sql_quoted_list( $slugs );
+
 		return "EXISTS ( SELECT 1 FROM {$wpdb->term_relationships} tr"
 			. " INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id"
 			. " INNER JOIN {$wpdb->terms} t ON t.term_id = tt.term_id"
-			. " WHERE tr.object_id = {$wpdb->posts}.ID AND tt.taxonomy = 'product_type' AND t.slug = 'external' )";
+			. " WHERE tr.object_id = {$wpdb->posts}.ID AND tt.taxonomy = 'product_type' AND t.slug IN ( {$slugs_in} ) )";
 	}
+
+	/**
+	 * @param string[] $values
+	 * @return string  'a','b',… (escaped).
+	 */
+	private static function sql_quoted_list( array $values ): string {
+		return implode(
+			',',
+			array_map(
+				static fn( string $v ): string => "'" . esc_sql( $v ) . "'",
+				$values
+			)
+		);
+	}
+
+	/**
+	 * LEFT JOIN fragment resolving ONE postmeta row per product for a meta key,
+	 * under alias `$alias` (a wp_postmeta row: `$alias.meta_value`).
+	 *
+	 * Derived-table shape, chosen by measurement (#223): a correlated scalar
+	 * subquery in ORDER BY, or a plain LEFT JOIN probed per product on the post_id
+	 * index, both cost a postmeta seek per catalogue row at sort time (20k rows:
+	 * 2.2–3.1 s / 1.8 s on the dev box); one range scan of the meta_key index,
+	 * grouped, then a PRIMARY KEY join, halves that (≈1 s) on WP's default
+	 * postmeta indexes (separate post_id and meta_key(191) — no composite). The
+	 * derived table is grouped by post_id, so a duplicate meta row can neither
+	 * multiply the product row nor change SQL_CALC_FOUND_ROWS, and MIN(meta_id)
+	 * picks the row get_post_meta( …, true ) would return.
+	 *
+	 * @param \wpdb  $wpdb
+	 * @param string $meta_key
+	 * @param string $alias
+	 * @return string
+	 */
+	private static function sql_join_first_meta( \wpdb $wpdb, string $meta_key, string $alias ): string {
+		$meta_key = esc_sql( $meta_key );
+
+		return " LEFT JOIN ( SELECT d.post_id, MIN( d.meta_id ) AS meta_id FROM {$wpdb->postmeta} d"
+			. " WHERE d.meta_key = '{$meta_key}' GROUP BY d.post_id ) {$alias}_d ON ( {$alias}_d.post_id = {$wpdb->posts}.ID )"
+			. " LEFT JOIN {$wpdb->postmeta} {$alias} ON ( {$alias}.meta_id = {$alias}_d.meta_id ) ";
+	}
+
+	/**
+	 * LEFT JOIN fragment resolving the FIRST term (by slug) of a taxonomy per
+	 * product, under alias `$alias` exposing `$alias.slug` and `$alias.name`.
+	 * Same grouped derived-table shape as sql_join_first_meta(), for the same
+	 * reasons (one row per product, no per-row EXISTS at sort time).
+	 *
+	 * @param \wpdb  $wpdb
+	 * @param string $taxonomy
+	 * @param string $alias
+	 * @return string
+	 */
+	private static function sql_join_first_term( \wpdb $wpdb, string $taxonomy, string $alias ): string {
+		$taxonomy = esc_sql( $taxonomy );
+
+		return " LEFT JOIN ( SELECT tr.object_id, MIN( t.slug ) AS slug, MIN( t.name ) AS name"
+			. " FROM {$wpdb->term_relationships} tr"
+			. " INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id"
+			. " INNER JOIN {$wpdb->terms} t ON t.term_id = tt.term_id"
+			. " WHERE tt.taxonomy = '{$taxonomy}' GROUP BY tr.object_id ) {$alias} ON ( {$alias}.object_id = {$wpdb->posts}.ID ) ";
+	}
+
+	/**
+	 * LEFT JOIN fragment exposing the product_visibility flags per product under
+	 * alias `wcabe_sort_vis`: `featured`, `ex_catalog`, `ex_search` (0/1, NULL
+	 * when the product carries no visibility term at all).
+	 *
+	 * @param \wpdb $wpdb
+	 * @return string
+	 */
+	private static function sql_join_visibility_flags( \wpdb $wpdb ): string {
+		return " LEFT JOIN ( SELECT tr.object_id,"
+			. " MAX( t.slug = 'featured' ) AS featured,"
+			. " MAX( t.slug = 'exclude-from-catalog' ) AS ex_catalog,"
+			. " MAX( t.slug = 'exclude-from-search' ) AS ex_search"
+			. " FROM {$wpdb->term_relationships} tr"
+			. " INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id"
+			. " INNER JOIN {$wpdb->terms} t ON t.term_id = tt.term_id"
+			. " WHERE tt.taxonomy = 'product_visibility' GROUP BY tr.object_id ) wcabe_sort_vis ON ( wcabe_sort_vis.object_id = {$wpdb->posts}.ID ) ";
+	}
+
+	/**
+	 * The product_type join every type-dependent spec shares (the `type` column
+	 * itself and the display guards). A product with no product_type term reads
+	 * as 'simple' (WC_Product_Factory's default) — hence the COALESCE in
+	 * sql_product_type_expr().
+	 */
+	private const SORT_TYPE_ALIAS = 'wcabe_sort_ptype';
+
+	private static function sql_join_product_type( \wpdb $wpdb ): string {
+		return self::sql_join_first_term( $wpdb, 'product_type', self::SORT_TYPE_ALIAS );
+	}
+
+	private static function sql_product_type_expr(): string {
+		return 'COALESCE( ' . self::SORT_TYPE_ALIAS . ".slug, 'simple' )";
+	}
+
+	/**
+	 * The server-sort spec table: every column the grid can sort across the whole
+	 * catalogue, keyed by column id (the REST `orderby` value), and how to derive
+	 * its sort key in SQL. build_sort_clauses() turns one entry into JOINs plus an
+	 * ORDER BY.
+	 *
+	 * Each entry:
+	 *  - kind   'post'   — a wp_posts column (`key` = column name).
+	 *           'lookup' — a wc_product_meta_lookup column (`key` = column name;
+	 *                      the lookup join is added on demand).
+	 *           'meta'   — a postmeta key (`key`), resolved to one row per product
+	 *                      through sql_join_first_meta().
+	 *           'expr'   — `joins` (closure( \wpdb ): string, LEFT JOIN fragments)
+	 *                      plus `key` (closure( \wpdb ): string, a SQL scalar over
+	 *                      those aliases).
+	 *  - type   'numeric_text'   — a postmeta STRING holding a number. The key is
+	 *                              CAST( NULLIF( TRIM( raw ), '' ) AS DECIMAL ):
+	 *                              NULLIF runs on the string BEFORE the cast, so
+	 *                              '0' survives as a real zero and only ''/NULL
+	 *                              are blank. (NULLIF( 0, '' ) on a number would
+	 *                              be NULL — MySQL compares the two as numbers.)
+	 *           'numeric_native' — an already-numeric column or expression (lookup
+	 *                              decimals/tinyints, menu_order, 0/1 flags). No
+	 *                              cast, no NULLIF; only NULL is blank, so 0 and
+	 *                              false rank as values.
+	 *           'string'         — raw string compare under the column collation;
+	 *                              NULL and '' are blank (post_title and post_name
+	 *                              CAN be '' — non-nullable is not non-empty).
+	 *  - guard  Optional 'not_variable' | 'external'. When the guard is false the
+	 *           row is treated as blank regardless of stored data — used where the
+	 *           grid shows the cell EMPTY for a product type, so a stale meta value
+	 *           never ranks it: Product_Helper::format_product() blanks the sale
+	 *           dates on variable parents and the External-only fields on every
+	 *           other type; sale_price is emitted by format_product() but rendered
+	 *           as "Varies" on variable parents by the grid's VariesRenderer. Adds
+	 *           the product_type join. Applied LAST, so it also wraps the
+	 *           key_asc / key_desc / blank overrides below.
+	 *  - default Optional string substituted for a MISSING or NULL meta row before
+	 *           the type rules run (COALESCE), for 'string' meta whose reader
+	 *           returns a default when the row is absent — `_manage_stock` and
+	 *           `_backorders` read as 'no', so a product that never had the row
+	 *           ranks with the explicit 'no' rows instead of in the blank bucket.
+	 *  - key_asc / key_desc / blank
+	 *           Full overrides (closure( \wpdb ): string each); only regular_price
+	 *           uses them, to keep WC core's min/max asymmetry and `_price` probe.
+	 *           That probe is the ONE correlated subquery this table emits into
+	 *           ORDER BY: "has a price" cannot be read from a single meta row
+	 *           (variable parents carry one `_price` row per child) nor from the
+	 *           lookup (an empty `_price` coerces to 0.0000, never NULL).
+	 *
+	 * Blank rows sort LAST in both directions, mirroring the grid's client-side
+	 * comparator, and posts.ID is always the final tiebreaker so pagination is
+	 * deterministic on ties.
+	 *
+	 * Cost model of the 'meta' / term joins: sql_join_first_meta() and
+	 * sql_join_first_term() are grouped derived tables materialised over EVERY row
+	 * of that meta key / taxonomy, and MySQL does not push the outer WHERE into
+	 * them (the join predicate is `ON post_id = posts.ID`, not a WHERE constant).
+	 * Measured 2–3× faster than a plain LEFT JOIN or a correlated subquery for the
+	 * unfiltered catalogue at 20k products; a heavily FILTERED page still pays that
+	 * fixed per-key grouping cost (~1 row per product plus variations) before the
+	 * outer filter applies. Accepted: the shape also guarantees one row per
+	 * product, so a duplicate meta row can neither multiply the row nor change the
+	 * total, which the plain join cannot.
+	 *
+	 * Entries added through the `wcabe_g2_sort_specs` filter are validated by
+	 * validate_sort_spec() and DROPPED (with _doing_it_wrong()) when malformed:
+	 * `post` / `lookup` keys must be bare SQL identifiers — they are interpolated
+	 * into ORDER BY as column names — and every closure slot must be callable.
+	 *
+	 * Deliberately NOT memoised: it is an array literal plus one option read
+	 * (is_cogs_enabled()), and the REST schema builds it once per request; a
+	 * static cache would go stale when COGS is toggled or the extension filter
+	 * is installed within one PHP process (tests).
+	 *
+	 * @return array<string, array<string, mixed>>
+	 */
+	public static function get_sort_specs(): array {
+		$specs = [
+			// wp_posts columns.
+			'id'                 => [ 'kind' => 'post', 'key' => 'ID', 'type' => 'numeric_native' ],
+			'menu_order'         => [ 'kind' => 'post', 'key' => 'menu_order', 'type' => 'numeric_native' ],
+			'name'               => [ 'kind' => 'post', 'key' => 'post_title', 'type' => 'string' ],
+			'slug'               => [ 'kind' => 'post', 'key' => 'post_name', 'type' => 'string' ],
+			'status'             => [ 'kind' => 'post', 'key' => 'post_status', 'type' => 'string' ],
+			'date_created'       => [ 'kind' => 'post', 'key' => 'post_date', 'type' => 'string' ],
+			'date_modified'      => [ 'kind' => 'post', 'key' => 'post_modified', 'type' => 'string' ],
+
+			// wc_product_meta_lookup columns (one row per product, PK product_id).
+			// `sku` is varchar NULL default '' populated from raw _sku, so '' and NULL
+			// are both SKU-less; lexical ordering under the table collation (typically
+			// *_ci) puts letters above digits on a descending sort — Woo-native (#189).
+			'sku'                => [ 'kind' => 'lookup', 'key' => 'sku', 'type' => 'string' ],
+			// stock_quantity is NULL when stock is not managed — blank, matching the
+			// "Varies"/empty cell. virtual/downloadable are tinyint 0/1.
+			'stock_quantity'     => [ 'kind' => 'lookup', 'key' => 'stock_quantity', 'type' => 'numeric_native' ],
+			'stock_status'       => [ 'kind' => 'lookup', 'key' => 'stock_status', 'type' => 'string' ],
+			'virtual'            => [ 'kind' => 'lookup', 'key' => 'virtual', 'type' => 'numeric_native' ],
+			'downloadable'       => [ 'kind' => 'lookup', 'key' => 'downloadable', 'type' => 'numeric_native' ],
+			// Price — mirrors WooCommerce core's order_by_price_{asc,desc}_post_clauses().
+			// Ascending ranks a variable parent by its cheapest child (min_price),
+			// descending by its most expensive (max_price). "Has a price" must be read
+			// from postmeta, not the lookup: WC writes an EMPTY `_price` for an unpriced
+			// product and the lookup's decimal columns coerce that to 0.0000, never
+			// NULL. EXISTS is multi-row safe (variable parents carry one `_price` row
+			// per child) and keeps a literal '0' price a real price.
+			'regular_price'      => [
+				'kind'     => 'lookup',
+				'key'      => 'min_price',
+				'type'     => 'numeric_native',
+				'key_asc'  => static fn( \wpdb $wpdb ): string => self::SORT_LOOKUP_ALIAS . '.min_price',
+				'key_desc' => static fn( \wpdb $wpdb ): string => self::SORT_LOOKUP_ALIAS . '.max_price',
+				'blank'    => static fn( \wpdb $wpdb ): string => "NOT EXISTS ( SELECT 1 FROM {$wpdb->postmeta} wcabe_price_probe"
+					. " WHERE wcabe_price_probe.post_id = {$wpdb->posts}.ID"
+					. " AND wcabe_price_probe.meta_key = '_price'"
+					. " AND wcabe_price_probe.meta_value <> '' )",
+			],
+
+			// postmeta strings holding numbers.
+			// sale_price: format_product() emits the raw value, but the grid renders
+			// "Varies" on variable parents (VariesRenderer), which hold no meaningful
+			// _sale_price of their own (a stale one can survive a type change), so
+			// they sort as blank rather than by that stale value.
+			'sale_price'         => [ 'kind' => 'meta', 'key' => '_sale_price', 'type' => 'numeric_text', 'guard' => 'not_variable' ],
+			'weight'             => [ 'kind' => 'meta', 'key' => '_weight', 'type' => 'numeric_text' ],
+			'length'             => [ 'kind' => 'meta', 'key' => '_length', 'type' => 'numeric_text' ],
+			'width'              => [ 'kind' => 'meta', 'key' => '_width', 'type' => 'numeric_text' ],
+			'height'             => [ 'kind' => 'meta', 'key' => '_height', 'type' => 'numeric_text' ],
+			// Sale dates are stored as UNIX timestamps; format_product() blanks them
+			// on variable parents, so the guard does the same.
+			'date_on_sale_from'  => [ 'kind' => 'meta', 'key' => '_sale_price_dates_from', 'type' => 'numeric_text', 'guard' => 'not_variable' ],
+			'date_on_sale_to'    => [ 'kind' => 'meta', 'key' => '_sale_price_dates_to', 'type' => 'numeric_text', 'guard' => 'not_variable' ],
+
+			// postmeta strings. Both read as 'no' when the row is missing (WC's
+			// getters default; format_product() renders an unchecked box / "Do not
+			// allow"), so a meta-less product ranks with the explicit 'no' rows.
+			'backorders'         => [ 'kind' => 'meta', 'key' => '_backorders', 'type' => 'string', 'default' => 'no' ],
+			'manage_stock'       => [ 'kind' => 'meta', 'key' => '_manage_stock', 'type' => 'string', 'default' => 'no' ],
+			// External-only fields: format_product() emits '' on every other type.
+			'button_text'        => [ 'kind' => 'meta', 'key' => '_button_text', 'type' => 'string', 'guard' => 'external' ],
+			'product_url'        => [ 'kind' => 'meta', 'key' => '_product_url', 'type' => 'string', 'guard' => 'external' ],
+
+			// Taxonomy-backed and derived columns.
+			'type'               => [
+				'kind'  => 'expr',
+				'joins' => static fn( \wpdb $wpdb ): string => self::sql_join_product_type( $wpdb ),
+				'key'   => static fn( \wpdb $wpdb ): string => self::sql_product_type_expr(),
+				'type'  => 'string',
+			],
+			// Sorted by the class NAME the grid displays, not the stored slug.
+			'shipping_class'     => [
+				'kind'  => 'expr',
+				'joins' => static fn( \wpdb $wpdb ): string => self::sql_join_first_term( $wpdb, 'product_shipping_class', 'wcabe_sort_ship' ),
+				'key'   => static fn( \wpdb $wpdb ): string => 'wcabe_sort_ship.name',
+				'type'  => 'string',
+			],
+			// 0/1 flag; a product with no visibility term at all is simply not featured.
+			'featured'           => [
+				'kind'  => 'expr',
+				'joins' => static fn( \wpdb $wpdb ): string => self::sql_join_visibility_flags( $wpdb ),
+				'key'   => static fn( \wpdb $wpdb ): string => 'COALESCE( wcabe_sort_vis.featured, 0 )',
+				'type'  => 'numeric_native',
+			],
+			// WC encodes visibility as two exclusion terms: both → hidden,
+			// exclude-from-search only → catalog, exclude-from-catalog only → search.
+			'catalog_visibility' => [
+				'kind'  => 'expr',
+				'joins' => static fn( \wpdb $wpdb ): string => self::sql_join_visibility_flags( $wpdb ),
+				'key'   => static fn( \wpdb $wpdb ): string => "( CASE WHEN wcabe_sort_vis.ex_catalog = 1 AND wcabe_sort_vis.ex_search = 1 THEN 'hidden'"
+					. " WHEN wcabe_sort_vis.ex_catalog = 1 THEN 'search'"
+					. " WHEN wcabe_sort_vis.ex_search = 1 THEN 'catalog'"
+					. " ELSE 'visible' END )",
+				'type'  => 'string',
+			],
+			// Featured image upload date: the attachment's post_date. The post_type
+			// gate mirrors Product_Helper::get_image_upload_date(), so a stale
+			// _thumbnail_id (deleted attachment, non-attachment post) is blank here
+			// exactly as it renders blank there.
+			'image_date'         => [
+				'kind'  => 'expr',
+				'joins' => static fn( \wpdb $wpdb ): string => self::sql_join_first_meta( $wpdb, '_thumbnail_id', 'wcabe_sort_img_meta' )
+					. " LEFT JOIN {$wpdb->posts} wcabe_sort_img ON ( wcabe_sort_img.ID = CAST( wcabe_sort_img_meta.meta_value AS UNSIGNED ) AND wcabe_sort_img.post_type = 'attachment' ) ",
+				'key'   => static fn( \wpdb $wpdb ): string => 'wcabe_sort_img.post_date',
+				'type'  => 'string',
+			],
+		];
+
+		// Cost of Goods only exists while WC's feature is on: the grid does not
+		// render the column otherwise, and the REST enum rejects the key.
+		if ( Product_Helper::is_cogs_enabled() ) {
+			$specs['cogs_value'] = [ 'kind' => 'meta', 'key' => '_cogs_total_value', 'type' => 'numeric_text' ];
+		}
+
+		/**
+		 * Filter the server-sort spec table. Extensions add entries for the
+		 * columns they contribute (same shape as the built-in entries); the key
+		 * becomes an accepted REST `orderby` value.
+		 *
+		 * @param array<string, array<string, mixed>> $specs
+		 */
+		$specs = apply_filters( 'wcabe_g2_sort_specs', $specs );
+
+		foreach ( $specs as $id => $spec ) {
+			$problem = is_array( $spec ) ? self::validate_sort_spec( $spec ) : 'entry is not an array';
+			if ( null !== $problem ) {
+				_doing_it_wrong(
+					__METHOD__,
+					esc_html( sprintf( 'Sort spec "%s" dropped: %s.', (string) $id, $problem ) ),
+					'1.0.0'
+				);
+				unset( $specs[ $id ] );
+			}
+		}
+
+		return $specs;
+	}
+
+	private const SORT_KINDS  = [ 'post', 'lookup', 'meta', 'expr' ];
+	private const SORT_TYPES  = [ 'numeric_text', 'numeric_native', 'string' ];
+	private const SORT_GUARDS = [ 'not_variable', 'external' ];
+
+	/**
+	 * Shape check for one sort-spec entry — the seam between the public filter and
+	 * build_sort_clauses(), which interpolates `key` into SQL for the `post` and
+	 * `lookup` kinds and calls the closure slots unguarded. A filter callback that
+	 * derives a spec from configuration (a user-typed meta key, say) must never be
+	 * able to reach ORDER BY with anything but a column identifier.
+	 *
+	 * @param array<string, mixed> $spec
+	 * @return string|null Human-readable problem, or null when the spec is valid.
+	 */
+	private static function validate_sort_spec( array $spec ): ?string {
+		$kind = $spec['kind'] ?? null;
+		if ( ! in_array( $kind, self::SORT_KINDS, true ) ) {
+			return 'kind must be one of ' . implode( '|', self::SORT_KINDS );
+		}
+		if ( ! in_array( $spec['type'] ?? null, self::SORT_TYPES, true ) ) {
+			return 'type must be one of ' . implode( '|', self::SORT_TYPES );
+		}
+		if ( 'expr' === $kind ) {
+			if ( ! is_callable( $spec['key'] ?? null ) ) {
+				return 'expr key must be callable';
+			}
+			if ( isset( $spec['joins'] ) && ! is_callable( $spec['joins'] ) ) {
+				return 'expr joins must be callable';
+			}
+		} else {
+			$key = $spec['key'] ?? null;
+			if ( ! is_string( $key ) || '' === $key ) {
+				return 'key must be a non-empty string';
+			}
+			if ( 'meta' !== $kind && ! preg_match( '/^[A-Za-z_][A-Za-z0-9_]*$/', $key ) ) {
+				return "{$kind} key must be a bare column identifier";
+			}
+		}
+		if ( isset( $spec['guard'] ) && ! in_array( $spec['guard'], self::SORT_GUARDS, true ) ) {
+			return 'guard must be one of ' . implode( '|', self::SORT_GUARDS );
+		}
+		if ( isset( $spec['default'] ) && ! is_string( $spec['default'] ) ) {
+			return 'default must be a string';
+		}
+		foreach ( [ 'key_asc', 'key_desc', 'blank' ] as $slot ) {
+			if ( isset( $spec[ $slot ] ) && ! is_callable( $spec[ $slot ] ) ) {
+				return "{$slot} must be callable";
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * The accepted REST `orderby` values: every sort-spec key, 'id' first.
+	 *
+	 * @return string[]
+	 */
+	public static function get_sortable_columns(): array {
+		return array_values( array_unique( array_merge( [ 'id' ], array_keys( self::get_sort_specs() ) ) ) );
+	}
+
+	/**
+	 * Build the posts_clauses callback applying one sort spec.
+	 *
+	 * ORDER BY shape: `( <blank> ) ASC, <key> <dir>, posts.ID <dir>` — blank rows
+	 * last in BOTH directions, then the key, then a tiebreaker that is never NULL
+	 * (unlike lookup.product_id on a LEFT JOIN miss, which would let tied rows
+	 * duplicate or vanish across page boundaries).
+	 *
+	 * Every non-post key is a plain column of a LEFT JOINed one-row-per-product
+	 * source (lookup table, or a grouped derived table — see sql_join_first_meta),
+	 * so the key expression is cheap to repeat in the blank test and
+	 * `$clauses['fields']` stays untouched: projecting a SELECT alias would make
+	 * WP_Query skip its query-result cache and its split-ID fast path (both keyed
+	 * on `fields` being unmodified).
+	 *
+	 * Each join fragment is added only if its alias is not already in the JOIN
+	 * clause (the visibility flags join is shared by two specs; a guard shares the
+	 * product_type join with the `type` spec).
+	 *
+	 * @param array<string, mixed> $spec One get_sort_specs() entry.
+	 * @param bool                 $asc  Sort direction.
+	 * @return callable( array, \WP_Query ): array
+	 */
+	private static function build_sort_clauses( array $spec, bool $asc ): callable {
+		return static function ( array $clauses, \WP_Query $query ) use ( $spec, $asc ): array {
+			global $wpdb;
+
+			if ( ! $query->get( self::SORT_QUERY_VAR ) ) {
+				return $clauses;
+			}
+
+			$alias = self::SORT_LOOKUP_ALIAS;
+			$dir   = $asc ? 'ASC' : 'DESC';
+			$joins = [];
+
+			switch ( $spec['kind'] ) {
+				case 'post':
+					$raw = "{$wpdb->posts}." . $spec['key'];
+					break;
+				case 'lookup':
+					$joins[ $alias ] = " LEFT JOIN {$wpdb->prefix}wc_product_meta_lookup AS {$alias}"
+						. " ON {$wpdb->posts}.ID = {$alias}.product_id ";
+					$raw = "{$alias}." . $spec['key'];
+					break;
+				case 'meta':
+					$joins['wcabe_sort_pm'] = self::sql_join_first_meta( $wpdb, (string) $spec['key'], 'wcabe_sort_pm' );
+					$raw = 'wcabe_sort_pm.meta_value';
+					break;
+				default:
+					$raw = (string) call_user_func( $spec['key'], $wpdb );
+					if ( isset( $spec['joins'] ) ) {
+						$fragment = (string) call_user_func( $spec['joins'], $wpdb );
+						// Keyed on the first alias in the fragment so a shared join
+						// (visibility flags, product type) is added once.
+						$joins[ self::first_join_alias( $fragment ) ] = $fragment;
+					}
+					break;
+			}
+
+			if ( isset( $spec['default'] ) ) {
+				$raw = "COALESCE( {$raw}, '" . esc_sql( (string) $spec['default'] ) . "' )";
+			}
+
+			switch ( $spec['type'] ) {
+				case 'numeric_text':
+					$key   = "CAST( NULLIF( TRIM( {$raw} ), '' ) AS DECIMAL(24,8) )";
+					$blank = "NULLIF( TRIM( {$raw} ), '' ) IS NULL";
+					break;
+				case 'numeric_native':
+					$key   = $raw;
+					$blank = "{$raw} IS NULL";
+					break;
+				default:
+					$key   = $raw;
+					$blank = "COALESCE( {$raw}, '' ) = ''";
+					break;
+			}
+
+			// Overrides FIRST, guard LAST: the guard wraps whatever key/blank the
+			// spec ends up with, so a spec combining `guard` with `key_asc` /
+			// `key_desc` / `blank` keeps the guard (the other order silently
+			// dropped it — the override replaced the guarded key wholesale).
+			$key_override = $asc ? ( $spec['key_asc'] ?? null ) : ( $spec['key_desc'] ?? null );
+			if ( null !== $key_override ) {
+				$key = (string) call_user_func( $key_override, $wpdb );
+			}
+			if ( isset( $spec['blank'] ) ) {
+				$blank = (string) call_user_func( $spec['blank'], $wpdb );
+			}
+
+			if ( ! empty( $spec['guard'] ) ) {
+				$joins[ self::SORT_TYPE_ALIAS ] = self::sql_join_product_type( $wpdb );
+				$type_expr = self::sql_product_type_expr();
+				$guard     = ( 'external' === $spec['guard'] )
+					? "{$type_expr} = 'external'"
+					: "{$type_expr} NOT IN ( " . self::sql_quoted_list( self::get_variable_product_types() ) . ' )';
+				$key   = "( CASE WHEN {$guard} THEN {$key} ELSE NULL END )";
+				$blank = "( NOT ( {$guard} ) OR {$blank} )";
+			}
+
+			foreach ( $joins as $join_alias => $fragment ) {
+				// Exact-alias guard: other filters join the same tables under their own
+				// aliases (`wcabe_sku_lookup`, `wcabe_ref_lookup`, `wcabe_img_meta`), so
+				// the check is on OUR alias, never the bare table name.
+				if ( false === strpos( (string) $clauses['join'], (string) $join_alias ) ) {
+					$clauses['join'] .= $fragment;
+				}
+			}
+
+			$clauses['orderby'] = " ( {$blank} ) ASC, {$key} {$dir}, {$wpdb->posts}.ID {$dir} ";
+
+			return $clauses;
+		};
+	}
+
+	/**
+	 * The first `wcabe_sort_*` alias named in a JOIN fragment — the key under
+	 * which build_sort_clauses() de-duplicates shared joins.
+	 */
+	private static function first_join_alias( string $fragment ): string {
+		return preg_match( '/\b(wcabe_sort_[a-z_]+)\b/', $fragment, $m ) ? $m[1] : md5( $fragment );
+	}
+
 
 	/**
 	 * Parse an ID filter expression into individual IDs and ranges.
@@ -3489,13 +4617,566 @@ class Product_Service {
 	}
 
 	/**
+	 * Bounded comparison in the three shapes prepare() needs.
+	 *
+	 * $expr and $ph are always this class's own literals (a column / CAST / CASE
+	 * expression and a placeholder token), never request data; the bound values go
+	 * through prepare().
+	 *
+	 * @param \wpdb          $wpdb
+	 * @param string         $expr SQL expression to bound.
+	 * @param int|float|null $min  Lower bound, null when unbounded.
+	 * @param int|float|null $max  Upper bound, null when unbounded.
+	 * @param string         $ph   Placeholder token: '%d', '%f' or '%s'.
+	 * @return string
+	 */
+	private static function sql_bound( \wpdb $wpdb, string $expr, $min, $max, string $ph ): string {
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- $expr is a hardcoded column/CAST expression and $ph a hardcoded placeholder token (invisible to the sniff but expanded by prepare()); the bound values are passed through prepare().
+		if ( null !== $min && null !== $max ) {
+			return $wpdb->prepare( "( {$expr} BETWEEN {$ph} AND {$ph} )", $min, $max );
+		}
+		if ( null !== $min ) {
+			return $wpdb->prepare( "( {$expr} >= {$ph} )", $min );
+		}
+		return $wpdb->prepare( "( {$expr} <= {$ph} )", $max );
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+	}
+
+	/**
+	 * Prepared `( expr IN ( … ) )` over a non-empty list of string values.
+	 *
+	 * $expr is always this class's own literal; the values go through prepare(),
+	 * one %s each.
+	 *
+	 * @param \wpdb    $wpdb
+	 * @param string   $expr
+	 * @param string[] $values Non-empty.
+	 * @return string
+	 */
+	private static function sql_in( \wpdb $wpdb, string $expr, array $values ): string {
+		$placeholders = implode( ', ', array_fill( 0, count( $values ), '%s' ) );
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- $expr is a hardcoded column/CASE expression and $placeholders a chain of `%s` tokens (one per value), all expanded by prepare() via the spread.
+		return $wpdb->prepare( "( {$expr} IN ( {$placeholders} ) )", ...$values );
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+	}
+
+	/**
+	 * Candidate-mode numeric test: compare only values provably inside the CAST's
+	 * safe range, and KEEP everything else for the PHP gate.
+	 *
+	 * CAST( x AS DECIMAL(12,2) ) silently clamps values outside ±9,999,999,999.99,
+	 * so a stored stock of 10000000001 with the same filter minimum passes in PHP
+	 * (which compares the float) but would be clamped below the minimum here — a
+	 * child-row loss. Raising the precision only moves the boundary. So a value
+	 * is compared only when it is a plain decimal with at most nine integer
+	 * digits; anything else (huge, exponent form, whitespace, non-numeric) is
+	 * never dropped by SQL and falls through to variation_matches_filters().
+	 *
+	 * @param \wpdb          $wpdb
+	 * @param string         $expr SQL expression yielding the stored string.
+	 * @param int|float|null $min
+	 * @param int|float|null $max
+	 * @return string
+	 */
+	private static function sql_decimal_range_or_keep( \wpdb $wpdb, string $expr, $min, $max ): string {
+		return self::sql_range_or_keep( $wpdb, $expr, "'^-?[0-9]{1,9}([.][0-9]+)?$'", 'DECIMAL(12,2)', '%f', $min, $max );
+	}
+
+	/**
+	 * Candidate-mode timestamp test: same range-or-keep idea for the sale-date
+	 * meta, which WC stores as Unix timestamps. A legacy non-numeric value
+	 * (pre-WC-3.0 `Y-m-d` strings) is parsed by PHP but CASTs to garbage here, so
+	 * it is kept for the PHP gate rather than compared.
+	 *
+	 * @param \wpdb    $wpdb
+	 * @param string   $expr
+	 * @param int|null $min
+	 * @param int|null $max
+	 * @return string
+	 */
+	private static function sql_timestamp_range_or_keep( \wpdb $wpdb, string $expr, $min, $max ): string {
+		return self::sql_range_or_keep( $wpdb, $expr, "'^[0-9]{1,10}$'", 'UNSIGNED', '%d', $min, $max );
+	}
+
+	/**
+	 * Shared shape of the two range-or-keep tests: compare only when the stored
+	 * string matches $regex, KEEP the row otherwise.
+	 *
+	 * Emitted as `( NOT numeric OR bound )`, which is the same truth table as
+	 * `( ( numeric AND bound ) OR NOT numeric )` — including a NULL $expr, where
+	 * both are NULL — but evaluates the REGEXP once per row instead of twice;
+	 * MySQL does no common-subexpression elimination, and $expr can itself be a
+	 * nested CASE (the stock-quantity inheritance cell).
+	 *
+	 * @param \wpdb          $wpdb
+	 * @param string         $expr  SQL expression yielding the stored string.
+	 * @param string         $regex Quoted SQL string literal for REGEXP.
+	 * @param string         $cast  CAST target type.
+	 * @param string         $ph    Placeholder token for the bounds.
+	 * @param int|float|null $min
+	 * @param int|float|null $max
+	 * @return string
+	 */
+	private static function sql_range_or_keep( \wpdb $wpdb, string $expr, string $regex, string $cast, string $ph, $min, $max ): string {
+		$numeric = "( {$expr} REGEXP {$regex} )";
+		$bound   = self::sql_bound( $wpdb, "CAST( {$expr} AS {$cast} )", $min, $max, $ph );
+		return "( NOT {$numeric} OR {$bound} )";
+	}
+
+	/**
+	 * Whether a date filter bound is a real, zero-padded calendar day.
+	 *
+	 * REST sanitises the date params but does not validate their shape. PHP's
+	 * variation_matches_filters() compares such strings LEXICALLY ('2026-05-10' <
+	 * '2026-4-30' is true), while MySQL parses them as dates — so a malformed
+	 * bound must never reach the candidate query, where SQL could be tighter than
+	 * PHP. Each bound is validated on its own so an ordinary one-sided filter
+	 * still narrows.
+	 *
+	 * @param string $date
+	 * @return bool
+	 */
+	private static function is_canonical_date( string $date ): bool {
+		if ( ! preg_match( '/^(\d{4})-(\d{2})-(\d{2})$/', $date, $m ) ) {
+			return false;
+		}
+		return checkdate( (int) $m[2], (int) $m[3], (int) $m[1] );
+	}
+
+	/**
+	 * Child-side SQL predicates over a `c`-aliased wp_posts variation row.
+	 *
+	 * ONE builder feeds two consumers so their child predicates cannot drift:
+	 *
+	 *  - 'surface'   — the combined posts_where callback's EXISTS branch, which
+	 *                  decides whether a variable PARENT surfaces through a child.
+	 *                  Emits the fragments exactly as they have always been
+	 *                  (collation-dependent comparisons, DECIMAL(10,2) casts), so
+	 *                  parent selection, totals and empty-parent rows are
+	 *                  unchanged by #218.
+	 *  - 'candidate' — narrow_children_by_sql()'s standalone query, which decides
+	 *                  which CHILDREN are worth hydrating. Every predicate here
+	 *                  must be a SUPERSET of what variation_matches_filters()
+	 *                  accepts (PHP stays the gate), so the comparisons are
+	 *                  byte-exact (CAST AS BINARY after case folding — PHP uses
+	 *                  strict in_array()/isset(), MySQL collations are case- and,
+	 *                  under PAD SPACE, trailing-space-insensitive), empty checks
+	 *                  use OCTET_LENGTH (NULLIF( col, '' ) is collation-bound),
+	 *                  numeric/timestamp tests keep out-of-range strings for PHP,
+	 *                  and the caller has already widened the bounds.
+	 *
+	 * The inheritance CASEs read the PARENT's _manage_stock / _backorders from
+	 * `$spec['parent_ms_col']` / `$spec['parent_bk_col']` when the caller supplies
+	 * them — the surface caller passes its outer wcabe_ms_meta / wcabe_bk_meta
+	 * aliases, which the correlated EXISTS can reference directly, so the main
+	 * query does not re-join the same parent rows once per child row scanned.
+	 * When absent (the standalone candidate query has no outer row) the fragment
+	 * joins them itself, keyed on c.post_parent — the variation's REAL parent,
+	 * which is what variation_matches_filters() reads too.
+	 *
+	 * Inheritance mirrors WC_Product_Variation (#207):
+	 *   manage_stock(child) = child manages OR parent manages ? yes : no
+	 *   backorders(child)   = child does not manage AND parent manages ? parent : child
+	 *   stock_qty(child)    = same branch rule; the inherited parent value passes
+	 *                         through wc_stock_amount(), so a missing/empty parent
+	 *                         _stock reads as 0, while an own empty _stock reads as
+	 *                         null (never matches).
+	 *
+	 * @param array  $spec Predicate inputs — see resolve_variation_child_spec().
+	 *                     Optional `parent_ms_col` / `parent_bk_col`: SQL column
+	 *                     expressions for the parent's _manage_stock / _backorders
+	 *                     already joined by the caller (surface mode only).
+	 * @param string $mode 'surface' or 'candidate'.
+	 * @return array{joins: string, parts: string[]}
+	 */
+	private function build_variation_child_predicates( array $spec, string $mode ): array {
+		global $wpdb;
+
+		$candidate = ( 'candidate' === $mode );
+		$joins     = '';
+		$parts     = [];
+
+		$non_empty = static function ( string $col ) use ( $candidate ): string {
+			return $candidate ? "OCTET_LENGTH( {$col} ) > 0" : "{$col} <> ''";
+		};
+		$exact     = static function ( string $expr ) use ( $candidate ): string {
+			return $candidate ? "CAST( {$expr} AS BINARY )" : $expr;
+		};
+		// Truthy set mirrors wc_string_to_bool(): strtolower(), then byte-exact
+		// 'yes' / 'true' / '1'. WC itself only ever writes 'yes', but a third-party
+		// writer storing '1'/'true' must resolve the same way here or the parent
+		// surfaces on a child the narrowing then drops.
+		$manages   = static function ( string $col ) use ( $candidate ): string {
+			return $candidate
+				? "( CAST( LOWER( COALESCE( {$col}, 'no' ) ) AS BINARY ) IN ( 'yes', '1', 'true' ) )"
+				: "( COALESCE( {$col}, 'no' ) IN ( 'yes', '1', 'true' ) )";
+		};
+
+		if ( ! empty( $spec['cogs'] ) ) {
+			$col     = 'wcabe_child_cogs.meta_value';
+			$joins  .= " INNER JOIN {$wpdb->postmeta} AS wcabe_child_cogs ON ( wcabe_child_cogs.post_id = c.ID AND wcabe_child_cogs.meta_key = '_cogs_total_value' ) ";
+			$bound   = $candidate
+				? self::sql_decimal_range_or_keep( $wpdb, $col, $spec['cogs']['min'], $spec['cogs']['max'] )
+				: self::sql_bound( $wpdb, "CAST( {$col} AS DECIMAL(10,2) )", $spec['cogs']['min'], $spec['cogs']['max'], '%f' );
+			$parts[] = '( ' . $non_empty( $col ) . " AND {$bound} )";
+		}
+
+		if ( ! empty( $spec['menu'] ) ) {
+			$parts[] = self::sql_bound( $wpdb, 'c.menu_order', $spec['menu']['min'], $spec['menu']['max'], '%d' );
+		}
+
+		if ( ! empty( $spec['image'] ) ) {
+			// INNER joins: no own image, a stale _thumbnail_id, or one pointing at a
+			// non-attachment means no row — the same "no match" PHP reaches through
+			// Product_Helper::get_image_upload_date().
+			$joins  .= " INNER JOIN {$wpdb->postmeta} AS wcabe_child_img_meta ON ( wcabe_child_img_meta.post_id = c.ID AND wcabe_child_img_meta.meta_key = '_thumbnail_id' ) ";
+			$joins  .= " INNER JOIN {$wpdb->posts} AS wcabe_child_img ON ( wcabe_child_img.ID = CAST( wcabe_child_img_meta.meta_value AS UNSIGNED ) AND wcabe_child_img.post_type = 'attachment' ) ";
+			$parts[] = self::sql_bound( $wpdb, 'wcabe_child_img.post_date', $spec['image']['min'], $spec['image']['max'], '%s' );
+		}
+
+		foreach ( (array) ( $spec['sale'] ?? [] ) as $range ) {
+			$col     = "{$range['child_alias']}.meta_value";
+			$joins  .= " INNER JOIN {$wpdb->postmeta} AS {$range['child_alias']} ON ( {$range['child_alias']}.post_id = c.ID AND {$range['child_alias']}.meta_key = '{$range['meta_key']}' ) ";
+			$bound   = $candidate
+				? self::sql_timestamp_range_or_keep( $wpdb, $col, $range['min'], $range['max'] )
+				: self::sql_bound( $wpdb, "CAST( {$col} AS UNSIGNED )", $range['min'], $range['max'], '%d' );
+			$parts[] = '( ' . $non_empty( $col ) . " AND {$bound} )";
+		}
+
+		$needs_manage_flags = ! empty( $spec['manage_stock'] ) || ! empty( $spec['backorders'] ) || ! empty( $spec['stock_qty'] );
+		if ( $needs_manage_flags ) {
+			// LEFT (not INNER) on both sides: a variation with no _manage_stock row
+			// must still be examined, reading as 'no' — and a variation with no
+			// _backorders / _stock row must still exist for the inheritance branch,
+			// where the parent's value is used instead.
+			$joins .= " LEFT JOIN {$wpdb->postmeta} AS wcabe_child_ms ON ( wcabe_child_ms.post_id = c.ID AND wcabe_child_ms.meta_key = '_manage_stock' ) ";
+
+			$parent_ms_col = $spec['parent_ms_col'] ?? null;
+			if ( null === $parent_ms_col ) {
+				$joins        .= " LEFT JOIN {$wpdb->postmeta} AS wcabe_child_pms ON ( wcabe_child_pms.post_id = c.post_parent AND wcabe_child_pms.meta_key = '_manage_stock' ) ";
+				$parent_ms_col = 'wcabe_child_pms.meta_value';
+			}
+
+			$child_manages  = $manages( 'wcabe_child_ms.meta_value' );
+			$parent_manages = $manages( $parent_ms_col );
+			$inherits       = "NOT {$child_manages} AND {$parent_manages}";
+
+			if ( ! empty( $spec['manage_stock'] ) ) {
+				// WC reports 'parent' (→ the parent's value, i.e. yes) for a
+				// non-managing child under a managing parent.
+				$parts[] = self::sql_in( $wpdb, $exact( "CASE WHEN {$child_manages} OR {$parent_manages} THEN 'yes' ELSE 'no' END" ), $spec['manage_stock'] );
+			}
+
+			if ( ! empty( $spec['backorders'] ) ) {
+				$joins        .= " LEFT JOIN {$wpdb->postmeta} AS wcabe_child_bk ON ( wcabe_child_bk.post_id = c.ID AND wcabe_child_bk.meta_key = '_backorders' ) ";
+				$parent_bk_col = $spec['parent_bk_col'] ?? null;
+				if ( null === $parent_bk_col ) {
+					$joins        .= " LEFT JOIN {$wpdb->postmeta} AS wcabe_child_pbk ON ( wcabe_child_pbk.post_id = c.post_parent AND wcabe_child_pbk.meta_key = '_backorders' ) ";
+					$parent_bk_col = 'wcabe_child_pbk.meta_value';
+				}
+				$parts[] = self::sql_in( $wpdb, $exact( "CASE WHEN {$inherits} THEN {$parent_bk_col} ELSE wcabe_child_bk.meta_value END" ), $spec['backorders'] );
+			}
+
+			if ( ! empty( $spec['stock_qty'] ) ) {
+				$joins .= " LEFT JOIN {$wpdb->postmeta} AS wcabe_child_stock ON ( wcabe_child_stock.post_id = c.ID AND wcabe_child_stock.meta_key = '_stock' ) ";
+				$joins .= " LEFT JOIN {$wpdb->postmeta} AS wcabe_child_pstock ON ( wcabe_child_pstock.post_id = c.post_parent AND wcabe_child_pstock.meta_key = '_stock' ) ";
+				// Byte-exact empty checks: under PAD SPACE collations NULLIF( col, '' )
+				// would turn an own _stock of ' ' into NULL and drop the child, while
+				// PHP's '' !== ' ' keeps it and wc_stock_amount( ' ' ) yields 0.
+				$own_qty    = 'CASE WHEN wcabe_child_stock.meta_value IS NULL OR OCTET_LENGTH( wcabe_child_stock.meta_value ) = 0 THEN NULL ELSE wcabe_child_stock.meta_value END';
+				$parent_qty = "CASE WHEN wcabe_child_pstock.meta_value IS NULL OR OCTET_LENGTH( wcabe_child_pstock.meta_value ) = 0 THEN '0' ELSE wcabe_child_pstock.meta_value END";
+				$qty        = "( CASE WHEN {$inherits} THEN {$parent_qty} ELSE {$own_qty} END )";
+				$parts[]    = "( {$qty} IS NOT NULL AND " . self::sql_decimal_range_or_keep( $wpdb, $qty, $spec['stock_qty']['min'], $spec['stock_qty']['max'] ) . ' )';
+			}
+		}
+
+		if ( ! empty( $spec['stock_status'] ) ) {
+			// The data store feeds the stored value through set_stock_status(), which
+			// maps a missing, empty or (byte-exactly) invalid value to 'instock'. So
+			// when 'instock' is selected, every such row must be KEPT; otherwise it
+			// reports 'instock', which is not selected, and cannot match anyway.
+			$col     = 'wcabe_child_ss.meta_value';
+			$joins  .= " LEFT JOIN {$wpdb->postmeta} AS wcabe_child_ss ON ( wcabe_child_ss.post_id = c.ID AND wcabe_child_ss.meta_key = '_stock_status' ) ";
+			$in      = self::sql_in( $wpdb, $exact( $col ), $spec['stock_status'] );
+			$valid   = array_values( array_map( 'strval', array_keys( (array) wc_get_product_stock_status_options() ) ) );
+			$parts[] = in_array( 'instock', $spec['stock_status'], true ) && ! empty( $valid )
+				? "( {$in} OR {$col} IS NULL OR NOT " . self::sql_in( $wpdb, $exact( $col ), $valid ) . ' )'
+				: $in;
+		}
+
+		return [
+			'joins' => $joins,
+			'parts' => $parts,
+		];
+	}
+
+	/**
+	 * Resolve the ORIGINAL request filters into the child-predicate spec the
+	 * candidate query narrows by.
+	 *
+	 * Deliberately fed from $filters, never from the post-hook $args:
+	 * variation_matches_filters() — the authoritative PHP gate — reads $filters,
+	 * so a wcabe_g2_get_products_args hook that injects or edits an arg (which
+	 * legitimately changes which PARENTS surface) must not narrow CHILDREN that
+	 * PHP has no filter for. The combined callback keeps its own $args-derived
+	 * spec for parent surfacing.
+	 *
+	 * Date bounds are validated per bound (see is_canonical_date()); an invalid
+	 * bound is simply omitted so PHP alone judges it.
+	 *
+	 * Protected (not private) alongside narrow_children_by_sql() so a test
+	 * subclass can drive the candidate query directly with a supplied children map.
+	 *
+	 * @param array $filters Sanitized request filters.
+	 * @return array|null Spec, or null when no SQL-expressible child filter is active.
+	 */
+	protected function resolve_variation_child_spec( array $filters ): ?array {
+		$num = static function ( $value ): ?float {
+			return isset( $value ) && '' !== $value ? (float) $value : null;
+		};
+		$int = static function ( $value ): ?int {
+			return isset( $value ) && '' !== $value ? (int) $value : null;
+		};
+		$date = static function ( $value ): string {
+			$value = isset( $value ) ? (string) $value : '';
+			return self::is_canonical_date( $value ) ? $value : '';
+		};
+		$list = static function ( $value ): ?array {
+			$values = array_values( array_map( 'strval', (array) $value ) );
+			return empty( $values ) ? null : $values;
+		};
+		$range = static function ( $min, $max ): ?array {
+			return ( null === $min && null === $max ) ? null : [ 'min' => $min, 'max' => $max ];
+		};
+
+		$spec = [
+			'cogs'         => Product_Helper::is_cogs_enabled() ? $range( $num( $filters['cogs_min'] ?? null ), $num( $filters['cogs_max'] ?? null ) ) : null,
+			'menu'         => $range( $int( $filters['menu_order_min'] ?? null ), $int( $filters['menu_order_max'] ?? null ) ),
+			'image'        => null,
+			'sale'         => [],
+			'manage_stock' => ! empty( $filters['manage_stock'] ) ? $list( $filters['manage_stock'] ) : null,
+			'backorders'   => ! empty( $filters['backorders'] ) ? $list( $filters['backorders'] ) : null,
+			'stock_status' => ! empty( $filters['stock_status'] ) ? $list( $filters['stock_status'] ) : null,
+			'stock_qty'    => $range( $num( $filters['stock_qty_min'] ?? null ), $num( $filters['stock_qty_max'] ?? null ) ),
+		];
+
+		$image_after  = $date( $filters['image_date_after'] ?? null );
+		$image_before = $date( $filters['image_date_before'] ?? null );
+		$spec['image'] = $range(
+			'' !== $image_after ? $image_after . ' 00:00:00' : null,
+			'' !== $image_before ? $image_before . ' 23:59:59' : null
+		);
+
+		$sale_axes = [
+			[ '_sale_price_dates_from', 'wcabe_sale_from_child', 'sale_start_after', 'sale_start_before' ],
+			[ '_sale_price_dates_to', 'wcabe_sale_to_child', 'sale_end_after', 'sale_end_before' ],
+		];
+		foreach ( $sale_axes as list( $meta_key, $child_alias, $after_key, $before_key ) ) {
+			list( $min, $max ) = $this->sale_date_filter_bounds( $date( $filters[ $after_key ] ?? null ), $date( $filters[ $before_key ] ?? null ) );
+			if ( null !== $min || null !== $max ) {
+				$spec['sale'][] = [
+					// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- Key of this class's own narrowing-spec array (consumed by build_variation_child_predicates()), not a WP_Query argument.
+					'meta_key'    => $meta_key,
+					'child_alias' => $child_alias,
+					'min'         => $min,
+					'max'         => $max,
+				];
+			}
+		}
+
+		// Every inactive axis is null or []; a spec with no active axis is null so
+		// the caller skips the query. Derived, not enumerated, so a new axis can
+		// not be forgotten here and silently disable the pre-filter for itself.
+		return array_filter( $spec ) ? $spec : null;
+	}
+
+	/**
+	 * Widen a candidate spec so every SQL predicate is a superset of the PHP check.
+	 *
+	 *  - sale dates: ± (one day + one hour) on the timestamp bounds — at least one
+	 *    local day in every zone, DST-safe, versus PHP's site-local Y-m-d compare;
+	 *  - COGS: ± 0.01 — the DECIMAL cast rounds to cents, PHP compares the float;
+	 *  - stock qty: ± 1 — wc_stock_amount() truncates ('9.9' → 9 passes max=9 in
+	 *    PHP), a floatval override does not, and the cents rounding sits inside.
+	 *
+	 * Menu order and image date compare exactly in both layers and are not widened.
+	 *
+	 * @param array $spec
+	 * @return array
+	 */
+	private static function widen_candidate_spec( array $spec ): array {
+		$widen = static function ( ?array $range, float $by ): ?array {
+			if ( null === $range ) {
+				return null;
+			}
+			return [
+				'min' => null === $range['min'] ? null : $range['min'] - $by,
+				'max' => null === $range['max'] ? null : $range['max'] + $by,
+			];
+		};
+
+		$spec['cogs']      = $widen( $spec['cogs'], 0.01 );
+		$spec['stock_qty'] = $widen( $spec['stock_qty'], 1.0 );
+
+		$slack = DAY_IN_SECONDS + HOUR_IN_SECONDS;
+		foreach ( $spec['sale'] as &$range ) {
+			$range['min'] = null === $range['min'] ? null : (int) $range['min'] - $slack;
+			$range['max'] = null === $range['max'] ? null : (int) $range['max'] + $slack;
+		}
+		unset( $range );
+
+		return $spec;
+	}
+
+	/**
+	 * Child ids per candidate query. Overridable so tests can exercise the
+	 * per-chunk failure fallback without seeding thousands of variations.
+	 *
+	 * 1000 placeholders per query stays well under max_allowed_packet /
+	 * max_prepared_stmt_count on default MySQL configs.
+	 *
+	 * @return int
+	 */
+	protected function narrow_children_chunk_size(): int {
+		return 1000;
+	}
+
+	/**
+	 * Drop, from each parent's child list, the variations that provably cannot
+	 * pass variation_matches_filters() — BEFORE they are primed and hydrated.
+	 *
+	 * With Include Variations on, every child of every parent on the page used
+	 * to be loaded as a full WC_Product_Variation and then discarded by the PHP
+	 * gate; a backorders search matching 50 variations still hydrated thousands.
+	 * This runs the candidate-mode fragment from build_variation_child_predicates()
+	 * as one standalone query per chunk of CHILD ids and intersects the result
+	 * with the existing child lists. It is a pre-filter only:
+	 *
+	 *  - it never ADDS ids, and it preserves get_children() order and whatever a
+	 *    third-party `woocommerce_get_children` filter did to the list — including
+	 *    an id it ADDED whose real post_parent is another product. That is why
+	 *    the query is keyed on `c.ID IN (…)`, the exact set PHP will iterate, and
+	 *    not on `c.post_parent`: a parent-keyed query could never return such a
+	 *    child and would silently drop a row the PHP gate accepts. The
+	 *    inheritance CASEs still read the variation's REAL parent through
+	 *    c.post_parent, which is what variation_matches_filters() reads too;
+	 *  - it carries no post_status predicate — the intersection with
+	 *    get_children() is the status gate, so a `woocommerce_variable_children_args`
+	 *    filter that widens to drafts keeps working;
+	 *  - a parent with no surviving child keeps an EMPTY list (never an absent key:
+	 *    interleave_variations() re-expands an absent key to the full list);
+	 *  - a chunk whose query FAILS keeps the full lists of every parent that had
+	 *    a child in it — a DB error must never read as "no candidates", which
+	 *    would hide every child of the chunk. Failure is read from query()'s
+	 *    return value, not from last_error: wpdb::query() returns false BEFORE
+	 *    flush() when the `query` filter empties the SQL or the connection is not
+	 *    ready, and on those paths last_error is untouched (still '') while
+	 *    last_result still holds the PREVIOUS query's rows.
+	 *
+	 * variation_matches_filters() remains the authoritative gate afterwards, so
+	 * the rendered rows are unchanged; only the hydration volume drops.
+	 *
+	 * @param array<int, int[]> $children_map parent id => child ids (from get_children()).
+	 * @param array             $spec         Unwidened spec from resolve_variation_child_spec().
+	 * @return array<int, int[]>
+	 */
+	protected function narrow_children_by_sql( array $children_map, array $spec ): array {
+		if ( empty( $children_map ) ) {
+			return $children_map;
+		}
+
+		$fragment = $this->build_variation_child_predicates( self::widen_candidate_spec( $spec ), 'candidate' );
+		if ( empty( $fragment['parts'] ) ) {
+			return $children_map;
+		}
+
+		// child id => parent ids that list it (a filter may list one id under
+		// several parents), in children_map order so chunks follow the page.
+		$child_parents = [];
+		foreach ( $children_map as $parent_id => $children ) {
+			foreach ( (array) $children as $child_id ) {
+				$child_id = (int) $child_id;
+				if ( $child_id > 0 ) {
+					$child_parents[ $child_id ][] = $parent_id;
+				}
+			}
+		}
+		if ( empty( $child_parents ) ) {
+			return $children_map;
+		}
+
+		global $wpdb;
+
+		$chunk_size     = max( 1, $this->narrow_children_chunk_size() );
+		$survivor_set   = [];
+		$failed_parents = [];
+
+		foreach ( array_chunk( array_keys( $child_parents ), $chunk_size ) as $chunk ) {
+			$placeholders = implode( ',', array_fill( 0, count( $chunk ), '%d' ) );
+			// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- $placeholders is a comma-joined string of `%d` tokens (one per child id, expanded by prepare() via spread); the joins/parts are this class's own prepared fragments. The leading comment is a stable marker for the failure-injection test.
+			$sql = $wpdb->prepare(
+				"SELECT /* wcabe_g2_narrow_variations */ c.ID FROM {$wpdb->posts} c{$fragment['joins']}"
+				. " WHERE c.ID IN ({$placeholders}) AND c.post_type = 'product_variation'"
+				. ' AND ' . implode( ' AND ', $fragment['parts'] ),
+				...$chunk
+			);
+			// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+
+			// Suppress only the printing of a failed query. query() returns false on
+			// EVERY failure path (SQL error, emptied by the `query` filter, connection
+			// not ready); only a non-false return guarantees last_result is fresh.
+			$was_suppressed = $wpdb->suppress_errors( true );
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.NotPrepared,PluginCheck.Security.DirectDB.UnescapedDBParameter -- $sql is the return value of $wpdb->prepare() above; a per-request pre-filter over a chunked IN list, nothing to cache.
+			$result = $wpdb->query( $sql );
+			$wpdb->suppress_errors( $was_suppressed );
+
+			if ( false === $result ) {
+				if ( defined( 'WP_DEBUG' ) && WP_DEBUG && function_exists( 'wc_get_logger' ) ) {
+					wc_get_logger()->warning( 'WCABE G2: variation pre-filter query failed; hydrating the full child lists for this chunk. ' . $wpdb->last_error, [ 'source' => 'wcabe-g2' ] );
+				}
+				foreach ( $chunk as $child_id ) {
+					foreach ( $child_parents[ $child_id ] as $parent_id ) {
+						$failed_parents[ $parent_id ] = true;
+					}
+				}
+				continue;
+			}
+
+			foreach ( (array) $wpdb->last_result as $row ) {
+				$survivor_set[ (int) $row->ID ] = true;
+			}
+		}
+
+		foreach ( $children_map as $parent_id => $children ) {
+			if ( isset( $failed_parents[ $parent_id ] ) ) {
+				continue;
+			}
+			$children_map[ $parent_id ] = array_values(
+				array_filter(
+					(array) $children,
+					static function ( $child_id ) use ( $survivor_set ): bool {
+						return isset( $survivor_set[ (int) $child_id ] );
+					}
+				)
+			);
+		}
+
+		return $children_map;
+	}
+
+	/**
 	 * Interleave variation rows after their parent variable products.
 	 *
 	 * @param array $formatted_products Formatted product arrays from format_product().
 	 * @param array $filters            Active filters to apply to variations.
 	 * @param array $children_map       Optional map of parent_id => [child_ids].
 	 *                                  When provided, avoids redundant wc_get_product()
-	 *                                  calls to re-load variable parents.
+	 *                                  calls to re-load variable parents. get_products()
+	 *                                  passes lists already pre-narrowed in SQL
+	 *                                  (narrow_children_by_sql(), #218); an EMPTY list
+	 *                                  means "no candidate survived" and must not be
+	 *                                  confused with an ABSENT key, which re-expands to
+	 *                                  the full child list below.
 	 * @return array
 	 */
 	// TODO: Phase 5 — consider capping variations per product when include_variations is on,
@@ -3503,6 +5184,9 @@ class Product_Service {
 	private function interleave_variations( array $formatted_products, array $filters = [], array $children_map = [] ): array {
 		$result          = [];
 		$has_meta_filter = $this->has_variation_meta_filters( $filters );
+		// Term ids → slugs once per page (#202); the per-child check compares
+		// against the variation's own stored slug without further lookups.
+		$attribute_slugs = $this->resolve_attribute_filter_slugs( $filters['attribute_filter'] ?? [] );
 
 		foreach ( $formatted_products as $product ) {
 			$result[] = $product;
@@ -3559,7 +5243,7 @@ class Product_Service {
 				foreach ( $children as $child_id ) {
 					$variation = wc_get_product( $child_id );
 					if ( $variation && $variation->is_type( 'variation' ) ) {
-						if ( $child_has_meta_filter && ! $this->variation_matches_filters( $variation, $child_filters ) ) {
+						if ( $child_has_meta_filter && ! $this->variation_matches_filters( $variation, $child_filters, $attribute_slugs ) ) {
 							continue;
 						}
 						$result[] = Product_Helper::format_variation( $variation );
@@ -3584,8 +5268,9 @@ class Product_Service {
 	 *
 	 * Returns an approximate flag because the raw COUNT(*) does not replicate
 	 * variation_matches_filters() — variation-level filters (price, stock_qty,
-	 * menu_order, manage_stock, backorders, search_description, search_sku) cause
-	 * an over-count at render time. Accepted as a safe upper bound.
+	 * menu_order, manage_stock, backorders, search_description, search_sku,
+	 * attribute_filter) cause an over-count at render time. Accepted as a safe
+	 * upper bound.
 	 *
 	 * @param int   $total_parents Total parents matching filters (from main query).
 	 * @param array $filters       Same filters passed to get_products_wc_crud().
@@ -3652,7 +5337,7 @@ class Product_Service {
 			-1,     // per_page (overridden to -1 internally)
 			$filters,
 			true,   // include_variations — MUST mirror main query's semantics
-			true    // ids_only_all_variable
+			self::QUERY_MODE_IDS_ALL_VARIABLE
 		);
 		return array_values( array_filter( array_map( 'absint', $result['products'] ) ) );
 	}
@@ -3709,6 +5394,10 @@ class Product_Service {
 		}
 		// Strict '' test, not empty(): "0" is a valid SKU.
 		if ( $this->sku_term_is_effective( (string) ( $filters['search_sku'] ?? '' ) ) ) {
+			return true;
+		}
+		// Attribute filter narrows children on axes used for variations (#202).
+		if ( ! empty( $filters['attribute_filter'] ) ) {
 			return true;
 		}
 		// search_short_description is not checked — variations don't have short
@@ -3814,11 +5503,18 @@ class Product_Service {
 	 * Uses WC getter methods for consistency with Product_Helper.
 	 * Each filter is only checked if set — missing filters are not restrictive.
 	 *
-	 * @param \WC_Product $variation
-	 * @param array       $filters
+	 * @param \WC_Product             $variation
+	 * @param array                   $filters
+	 * @param array<string, string[]> $attribute_slugs Variation-attribute key => selected term
+	 *                                                 slugs, from resolve_attribute_filter_slugs().
+	 *                                                 Empty when no attribute filter is active.
+	 *                                                 Required (no default) on purpose: every other
+	 *                                                 predicate here reads $filters, so a caller
+	 *                                                 that forgot this argument would silently skip
+	 *                                                 attribute narrowing (#202).
 	 * @return bool
 	 */
-	private function variation_matches_filters( \WC_Product $variation, array $filters ): bool {
+	private function variation_matches_filters( \WC_Product $variation, array $filters, array $attribute_slugs ): bool {
 		// Price range.
 		if ( ! empty( $filters['price_min'] ) || ! empty( $filters['price_max'] ) ) {
 			$price = (float) $variation->get_price();
@@ -3987,9 +5683,81 @@ class Product_Service {
 			return false;
 		}
 
+		// Attribute filter — narrows only on axes this parent USES for variations
+		// (#202). WC's wc_get_product_variation_attributes() (behind
+		// get_attributes()) already drops variation meta for attributes the parent
+		// does not flag is_variation, and injects '' for a variation-enabled axis
+		// the child has no meta for. So: key absent → descriptive attribute →
+		// parent-level match → keep the child; '' → "Any" → matches every selected
+		// term; otherwise the child's own slug must be one of the selected slugs.
+		// Multiple taxonomies AND together, multiple terms within one taxonomy OR
+		// together — mirroring the parent-level tax_query. $attribute_slugs is
+		// keyed by the same variation-attribute key get_attributes() uses (see
+		// resolve_attribute_filter_slugs()), so this is a plain key lookup.
+		if ( ! empty( $attribute_slugs ) ) {
+			$own = $variation->get_attributes();
+			foreach ( $attribute_slugs as $axis_key => $slugs ) {
+				if ( ! array_key_exists( $axis_key, $own ) ) {
+					continue;
+				}
+				$value = (string) $own[ $axis_key ];
+				if ( '' === $value ) {
+					continue;
+				}
+				if ( ! in_array( $value, $slugs, true ) ) {
+					return false;
+				}
+			}
+		}
+
 		// Short description — variations don't have one (no postmeta equivalent),
 		// so skip this check; the parent-level post_excerpt filter already ran.
 
 		return true;
+	}
+
+	/**
+	 * Resolve the attribute filter's selected term ids to slugs, once per page,
+	 * so variation_matches_filters() compares against a variation's own stored
+	 * attribute value (a term slug) without a term lookup per child.
+	 *
+	 * Taxonomies that do not exist or resolve to no slugs are omitted: the
+	 * parent-level tax_query cannot surface a parent through them (it resolves
+	 * term ids through the same WP_Term_Query filters get_terms() uses), so
+	 * omitting is defensive, not behavioural.
+	 *
+	 * The result is keyed by WC's VARIATION-attribute key, not the taxonomy
+	 * name. WC_Product::set_attributes() stores a parent attribute under
+	 * sanitize_title( name ) and wc_get_product_variation_attributes() derives
+	 * the child's key from that, so a non-Latin taxonomy such as `pa_цвет`
+	 * reads as `pa_%d1%86%d0%b2%d0%b5%d1%82` on the variation. Identity for
+	 * ASCII names. Existence is checked on the raw name — sanitize_key() would
+	 * collapse `pa_цвет` to `pa_` (see the parent-level tax_query build).
+	 *
+	 * @param array<string, int[]> $attribute_filter Taxonomy => selected term ids.
+	 * @return array<string, string[]> Variation-attribute key => selected term slugs.
+	 */
+	private function resolve_attribute_filter_slugs( array $attribute_filter ): array {
+		$resolved = [];
+		foreach ( $attribute_filter as $taxonomy => $term_ids ) {
+			$taxonomy = (string) $taxonomy;
+			$term_ids = array_values( array_filter( array_map( 'absint', (array) $term_ids ) ) );
+			if ( '' === $taxonomy || empty( $term_ids ) || ! taxonomy_exists( $taxonomy ) ) {
+				continue;
+			}
+			$slugs = get_terms(
+				[
+					'taxonomy'   => $taxonomy,
+					'include'    => $term_ids,
+					'hide_empty' => false,
+					'fields'     => 'slugs',
+				]
+			);
+			if ( is_wp_error( $slugs ) || empty( $slugs ) ) {
+				continue;
+			}
+			$resolved[ sanitize_title( $taxonomy ) ] = array_values( array_map( 'strval', $slugs ) );
+		}
+		return $resolved;
 	}
 }

@@ -9,6 +9,7 @@ namespace WCABE_G2\REST;
 
 use WCABE_G2\Helpers\Page_Size_Helper;
 use WCABE_G2\Helpers\Permission_Helper;
+use WCABE_G2\Services\Export_Service;
 use WCABE_G2\Services\View_Service;
 
 defined( 'ABSPATH' ) || exit;
@@ -21,36 +22,62 @@ class User_Settings_Controller extends \WP_REST_Controller {
 	private const META_KEY = 'wcabe_g2_user_settings';
 
 	/**
-	 * Settings schema. Every 'integer' field MUST have a matching
-	 * case in update_settings()'s switch statement, or its value
-	 * will be silently dropped. See the pageSize branch as the
-	 * current reference pattern.
+	 * Settings schema. Every 'integer' field MUST have a matching case in
+	 * update_settings()'s switch statement, or its value will be silently
+	 * dropped — see the pageSize branch as the current reference pattern.
+	 * 'string' fields with a fixed vocabulary MUST declare 'enum' (invalid
+	 * values are then dropped, keeping the prior value); a 'string' field
+	 * without 'enum' accepts any sanitized string.
+	 *
+	 * A method rather than a const because constant expressions cannot call
+	 * array_keys() — the exportDelimiter enum derives from
+	 * Export_Service::DELIMITERS so the two can never drift.
+	 *
+	 * @return array<string, array<string, mixed>>
 	 */
-	private const SCHEMA = [
-		'pageSize'            => [ 'type' => 'integer', 'default' => Page_Size_Helper::DEFAULT_PAGE_SIZE ],
-		'includeVariations'   => [ 'type' => 'boolean', 'default' => false ],
-		'darkMode'            => [ 'type' => 'boolean', 'default' => false ],
-		'rowHeightPreset'     => [ 'type' => 'string',  'default' => 'default' ],
-		'columnState'         => [ 'type' => 'json',    'default' => null ],
-		'imagePreviewEnabled' => [ 'type' => 'boolean', 'default' => true ],
-		'autoLoadProducts'    => [ 'type' => 'boolean', 'default' => true ],
-		'showAdminBarShortcut' => [ 'type' => 'boolean', 'default' => true ],
-		'refreshAfterSave'    => [ 'type' => 'boolean', 'default' => true ],
-		// Working-layout draft (views working-state redesign). filterDraft is the
-		// filter half (view `filters` shape); activeViewId is the baseline pointer
-		// and the load-precedence "has-draft" marker (nullable — never (string)-cast).
-		'filterDraft'         => [ 'type' => 'filters',         'default' => null ],
-		'activeViewId'        => [ 'type' => 'nullable_string', 'default' => null ],
-		// Opaque scope stamp recorded alongside filterDraft, identifying the context
-		// the draft's entity ids were resolved in. Tier-neutral: Free never
-		// interprets the value, it only round-trips it so the frontend can compare
-		// the stored stamp against the current one and discard a draft whose entity
-		// ids belong to a different scope (see stripScopedFilters / filterScopeKey
-		// registry slot). Null = no stamp recorded.
-		'filterScopeKey'      => [ 'type' => 'nullable_string', 'default' => null ],
-	];
-
-	private const VALID_ROW_HEIGHT_PRESETS = [ 'compact', 'default', 'comfortable' ];
+	private static function schema(): array {
+		return [
+			'pageSize'            => [ 'type' => 'integer', 'default' => Page_Size_Helper::DEFAULT_PAGE_SIZE ],
+			'includeVariations'   => [ 'type' => 'boolean', 'default' => false ],
+			'darkMode'            => [ 'type' => 'boolean', 'default' => false ],
+			'rowHeightPreset'     => [
+				'type'    => 'string',
+				'default' => 'default',
+				'enum'    => [ 'compact', 'default', 'comfortable' ],
+			],
+			'columnState'         => [ 'type' => 'json',    'default' => null ],
+			'imagePreviewEnabled' => [ 'type' => 'boolean', 'default' => true ],
+			'autoLoadProducts'    => [ 'type' => 'boolean', 'default' => true ],
+			'showAdminBarShortcut' => [ 'type' => 'boolean', 'default' => true ],
+			'refreshAfterSave'    => [ 'type' => 'boolean', 'default' => true ],
+			// Working-layout draft (views working-state redesign). filterDraft is the
+			// filter half (view `filters` shape); activeViewId is the baseline pointer
+			// and the load-precedence "has-draft" marker (nullable — never (string)-cast).
+			'filterDraft'         => [ 'type' => 'filters',         'default' => null ],
+			'activeViewId'        => [ 'type' => 'nullable_string', 'default' => null ],
+			// Opaque scope stamp recorded alongside filterDraft, identifying the context
+			// the draft's entity ids were resolved in. Tier-neutral: Free never
+			// interprets the value, it only round-trips it so the frontend can compare
+			// the stored stamp against the current one and discard a draft whose entity
+			// ids belong to a different scope (see stripScopedFilters / filterScopeKey
+			// registry slot). Null = no stamp recorded.
+			'filterScopeKey'      => [ 'type' => 'nullable_string', 'default' => null ],
+			'exportDelimiter'     => [
+				'type'    => 'string',
+				'default' => 'comma',
+				'enum'    => array_keys( Export_Service::DELIMITERS ),
+			],
+			// Products per save batch. Tier-neutral: Free stores and round-trips the
+			// mode without interpreting it — only Pro's saveChunkSizer registry slot
+			// gives the values meaning (a Free install saves fixed-25 regardless).
+			// Mirrors SAVE_BATCH_SIZES in assets/src/types/api.ts.
+			'saveBatchSize'       => [
+				'type'    => 'string',
+				'default' => 'adaptive',
+				'enum'    => [ 'adaptive', '25', '50', '100' ],
+			],
+		];
+	}
 
 	public function register_routes(): void {
 		register_rest_route( $this->namespace, '/' . $this->rest_base, [
@@ -109,7 +136,7 @@ class User_Settings_Controller extends \WP_REST_Controller {
 
 		$current = self::get_all();
 
-		foreach ( self::SCHEMA as $key => $schema ) {
+		foreach ( self::schema() as $key => $schema ) {
 			if ( ! array_key_exists( $key, $body ) ) {
 				continue;
 			}
@@ -131,13 +158,12 @@ class User_Settings_Controller extends \WP_REST_Controller {
 					break;
 
 				case 'string':
-					if ( 'rowHeightPreset' === $key ) {
-						$sanitized = sanitize_text_field( (string) $value );
-						if ( in_array( $sanitized, self::VALID_ROW_HEIGHT_PRESETS, true ) ) {
-							$current[ $key ] = $sanitized;
-						}
-					} else {
-						$current[ $key ] = sanitize_text_field( (string) $value );
+					$sanitized = sanitize_text_field( (string) $value );
+					// Enum-constrained strings DROP invalid values (the prior value is
+					// kept) rather than resetting to the default — a malformed request
+					// must not have side effects.
+					if ( ! isset( $schema['enum'] ) || in_array( $sanitized, $schema['enum'], true ) ) {
+						$current[ $key ] = $sanitized;
 					}
 					break;
 
@@ -212,7 +238,7 @@ class User_Settings_Controller extends \WP_REST_Controller {
 		}
 
 		$result = [];
-		foreach ( self::SCHEMA as $key => $schema ) {
+		foreach ( self::schema() as $key => $schema ) {
 			$result[ $key ] = array_key_exists( $key, $stored ) ? $stored[ $key ] : $schema['default'];
 		}
 

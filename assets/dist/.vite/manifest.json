@@ -4,12 +4,12 @@
     "src": "assets/fonts/PlusJakartaSans-Variable.woff2"
   },
   "assets/src/main.tsx": {
-    "file": "assets/main-V9rY9XMr.js",
+    "file": "assets/main-C8TNUf1V.js",
     "name": "main",
     "src": "assets/src/main.tsx",
     "isEntry": true,
     "css": [
-      "assets/main-D5Lgb2qa.css"
+      "assets/main-Mt66QZMA.css"
     ],
     "assets": [
       "assets/PlusJakartaSans-Variable-BRvGyiPC.woff2"

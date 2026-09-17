@@ -4,7 +4,7 @@ Tags: bulk edit, product editor, product bulk edit, woocommerce products, invent
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 8.0
-Stable tag: 1.2.0
+Stable tag: 1.3.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -30,17 +30,18 @@ No rebuilding of your catalog on a third-party server. No syncing. Less waiting.
 * **Variations inline** — expand any variable product and edit its variations as child rows, with the parent–child grouping preserved when you sort
 * **Fill handle** — drag a cell down (or up) to copy its value to neighboring cells, Excel-style
 * **Bulk operations** — apply percentage price adjustments, find-and-replace, text append and prepend, and bulk category and tag assignment across many products at once
-* **Wide field coverage** — prices, stock, SKUs, statuses, categories, tags, shipping class, menu order, upsells and cross-sells, product URL and button text for external products, and more
+* **Wide field coverage** — prices, stock, SKUs, slugs, statuses, categories, tags, shipping class, menu order, upsells and cross-sells, product URL and button text for external products, and more
 * **Saved views** — save filter sets and column layouts as named views for one-click recall, and share them between sites with view import/export
 * **Filters** — filter by category, tags, product type, stock status, name and SKU (with exact/contains match modes and CSV SKU lists), description, dates created, modified, on sale, or image uploaded, and more
 * **Column management** — show, hide, reorder, resize, and pin columns; each user's layout is saved separately
-* **Keyboard shortcuts** — navigate and edit without touching the mouse
+* **Whole-catalog sorting** — sort any column and the entire catalog is ordered across pages, not just the products on the current page; numbers sort as numbers and empty values stay at the end
+* **Keyboard shortcuts** — navigate and edit without touching the mouse; arrow keys move between cells even while you are typing
 * **Product operations** — duplicate and change status right from the grid
 * **Image and gallery management** — set featured images and manage product galleries directly from the grid
-* **CSV export** — export the current filtered view to CSV in one click, including large catalogs
+* **CSV export** — export the current filtered view to CSV in one click, in the grid's sort order, with your choice of comma, semicolon, or tab delimiter, including large catalogs
 * **Dark mode** — switch between light and dark themes
 * **Fast loading** — virtualized rendering handles thousands of products without the browser choking, with a configurable page size
-* **Plays well with others** — products from third-party type plugins (such as bundles or subscriptions) appear in the grid with their common fields editable, and an optional setting re-fires WordPress save hooks so sync and cache plugins stay in step
+* **Plays well with others** — products from third-party type plugins (such as YITH bundles or subscriptions) appear in the grid with their common fields editable, and an optional setting re-fires WordPress save hooks so sync and cache plugins stay in step
 
 = Built on proper WooCommerce APIs =
 
@@ -133,6 +134,25 @@ Nothing. No data is lost, no cleanup is needed. The plugin only reads and writes
 
 == Changelog ==
 
+= 1.3.0 =
+* Sorting any column now orders your entire catalog across every page, instead of only re-ordering the products on the current page. Price, stock and dimension columns sort numerically (1001 no longer appears before 11), Regular price ranks products by the price customers actually pay, and products with no value in the sorted column stay at the end whichever direction you sort.
+* Added the product Slug (permalink) field. Show the Slug column from the column picker, edit slugs inline or with the bulk-edit panel, and include them in CSV exports. Slugs that would be too long or left empty are rejected with a clear error instead of being silently changed by WordPress.
+* CSV export now lets you choose the field delimiter — comma, semicolon, or tab — and remembers your choice. Exported files follow the grid's sort order.
+* While editing a cell, the ↓ and ↑ arrow keys now save the value and move to the cell below or above, spreadsheet-style.
+* Flat-price YITH Product Bundles can now be edited like other products: prices, sale dates, stock, shipping class and other standard fields, inline and in Bulk Edit.
+* Category, tag and attribute pickers now have "Checked / Show all" and All / None shortcuts, and the Bulk Edit field picker can be driven entirely from the keyboard.
+* Variation rows now show each attribute value after the parent name — e.g. "Fitness Tank (Blue)(L)" — in the grid and in CSV exports.
+* Saving large batches is faster, applying bulk edits shows a busy indicator, and filtering with "Include variations" on catalogs with many variations loads noticeably lighter.
+* Stock quantities with decimals are now flagged in the grid and in Bulk Edit when WooCommerce will store them as whole numbers.
+* Deleting a saved view now asks for confirmation in a dialog, and error notices show the message returned by the server instead of a generic error.
+* Fixed the attribute, backorders and manage-stock filters showing every variation of a matching product instead of only the variations that match when "Include variations" is on.
+* Fixed attribute filters with non-Latin names (for example "Цвет") being silently ignored.
+* Fixed variation names showing a raw "&#8211;" code when the product title contains a dash.
+* Fixed the Product URL filter leaking into product queries run by other plugins during the same request.
+* Fixed the Title and SKU filter boxes cutting off longer search terms; they now grow to fit.
+* Fixed horizontal scrollbars in the Views menu and the Export popover, and dialogs opening partly off-screen under conflicting admin styles.
+* A save that fails part-way now verifies which changes actually reached the server before offering a retry, so nothing is saved twice.
+
 = 1.2.0 =
 * Added Cost of Goods (COGS) as an editable product column when WooCommerce's Cost of Goods Sold feature is enabled. Edit it inline or with the bulk-edit panel, filter products by a Cost of Goods range, and include it in CSV exports.
 * Added a Published on column — show it in the grid, edit its full date and time inline, and bulk-edit it — plus a read-only Modified on column. Both are available in CSV export.
@@ -195,6 +215,9 @@ Nothing. No data is lost, no cleanup is needed. The plugin only reads and writes
 * Initial release.
 
 == Upgrade Notice ==
+
+= 1.3.0 =
+Whole-catalog sorting on every column, product Slug editing, CSV delimiter choice and grid-order export, arrow-key navigation while editing, YITH bundle support, and many fixes.
 
 = 1.2.0 =
 Major feature release: upsells/cross-sells, shipping class, product URL and button text editing, tags and sale-date filters, view import/export, SKU match modes, third-party product types, and many fixes.

@@ -142,6 +142,27 @@ class Product_Helper {
 	}
 
 	/**
+	 * Whether the site's `woocommerce_stock_amount` filter truncates stock
+	 * quantities to whole numbers (WC core registers `intval` by default; stores
+	 * selling by weight/length swap it for `floatval`, which returns false here).
+	 *
+	 * `wc_is_stock_amount_integer()` (WC 10.1+) is `wc_stock_amount( 1 ) === 1`.
+	 * Our floor is WC 10.0, so below that the same probe is run inline: a
+	 * floatval pipeline yields float `1.0`, and `1.0 === 1` is false in PHP.
+	 *
+	 * Intentionally NOT memoized: the filter can be swapped within a request
+	 * (tests do so inside try/finally), so a static cache would go stale.
+	 *
+	 * @return bool
+	 */
+	public static function is_stock_amount_integer(): bool {
+		if ( function_exists( 'wc_is_stock_amount_integer' ) ) {
+			return wc_is_stock_amount_integer();
+		}
+		return function_exists( 'wc_stock_amount' ) && wc_stock_amount( 1 ) === 1;
+	}
+
+	/**
 	 * Upload date of an image attachment, or '' when there is no usable image.
 	 *
 	 * The single source of truth for the "Image uploaded" value: the grid/CSV
@@ -235,7 +256,12 @@ class Product_Helper {
 		$data = [
 			'id'                     => $product_id,
 			'name'                   => wp_specialchars_decode( $product->get_name() ),
-			'slug'                   => $product->get_slug(),
+			// urldecode(): sanitize_title() stores non-ASCII slugs percent-encoded
+			// (utf8_uri_encode), and WP admin's own slug box decodes them for display
+			// via the `editable_slug` → urldecode filter. Emit the readable form so the
+			// grid and CSV match what the user sees elsewhere; the write path
+			// re-encodes through sanitize_title(), so the round trip is stable.
+			'slug'                   => urldecode( $product->get_slug() ),
 			'sku'                    => $product->get_sku(),
 			'type'                   => $product->get_type(),
 			'status'                 => $product->get_status(),
@@ -350,11 +376,15 @@ class Product_Helper {
 	}
 
 	/**
-	 * Human-readable display name for a variation ("Parent – Blue, Large").
+	 * Human-readable display name for a variation ("Parent (Blue)(Large)").
 	 *
-	 * WC stores just the parent title in post_title for variations, so we append
-	 * attribute values ourselves. If a custom title has been set on the variation
-	 * that differs from the parent, respect it.
+	 * Always built from attribute meta — the stored WC post title is deliberately
+	 * ignored (hard switch, issue #181): WC only embeds attributes in stored
+	 * titles for variations with ≤2 attributes, and stale/custom stored titles
+	 * can lack attribute values entirely, so trusting it yields inconsistent
+	 * rows. Per-value parentheses match the legacy WCABE scannable format.
+	 * Taxonomy attribute slugs resolve to term names; custom attributes show
+	 * their raw stored value; "Any" (empty) attributes are skipped.
 	 *
 	 * Deliberately NOT WC's get_formatted_name(): that returns HTML (it embeds a
 	 * "#<id>" and a <span class="description"> block), which must never reach a
@@ -365,12 +395,13 @@ class Product_Helper {
 	 * @return string Plain text, not HTML. Not yet specialchars-decoded.
 	 */
 	public static function variation_display_name( \WC_Product_Variation $variation ): string {
-		$parent_title    = get_the_title( $variation->get_parent_id() );
-		$variation_title = $variation->get_title();
-
-		if ( '' !== $variation_title && $variation_title !== $parent_title ) {
-			return $variation_title;
-		}
+		// Raw post title, NOT get_the_title() (#195): the_title filters run
+		// wptexturize, which turns " - " into the numeric entity &#8211; —
+		// wp_specialchars_decode() at the callers decodes only NAMED entities,
+		// so the literal "&#8211;" would reach the JSON response. Raw also keeps
+		// variation names byte-consistent with parent rows, which display the
+		// untexturized get_name(). Same source WC's own title generator uses.
+		$parent_title = get_post_field( 'post_title', $variation->get_parent_id() );
 
 		$attrs = $variation->get_attributes();
 		ksort( $attrs );
@@ -389,7 +420,7 @@ class Product_Helper {
 
 		$name = $parent_title;
 		if ( ! empty( $term_names ) ) {
-			$name .= ' – ' . implode( ', ', $term_names );
+			$name .= ' (' . implode( ')(', $term_names ) . ')';
 		}
 
 		return $name;
@@ -660,7 +691,8 @@ class Product_Helper {
 			'id'                     => $variation->get_id(),
 			'parent_id'              => $variation->get_parent_id(),
 			'name'                   => wp_specialchars_decode( $name ),
-			'slug'                   => $variation->get_slug(),
+			// urldecode(): see format_product() — readable form of a percent-encoded slug.
+			'slug'                   => urldecode( $variation->get_slug() ),
 			'sku'                    => $variation->get_sku(),
 			'type'                   => 'variation',
 			'status'                 => $variation->get_status(),

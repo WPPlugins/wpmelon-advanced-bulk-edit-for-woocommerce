@@ -18,6 +18,8 @@ defined( 'ABSPATH' ) || exit;
 
 class Products_Controller extends \WP_REST_Controller {
 
+	use Raises_Resource_Limits;
+
 	/**
 	 * Maximum number of products per batch request.
 	 */
@@ -25,6 +27,20 @@ class Products_Controller extends \WP_REST_Controller {
 
 	protected $namespace = 'wcabe/g2';
 	protected $rest_base = 'products';
+
+	/**
+	 * The effective per-request batch ceiling.
+	 *
+	 * `wcabe_g2_batch_limit` may LOWER the limit per site; it can never raise it
+	 * above BATCH_LIMIT, because the REST arg schema's `maxItems` uses the raw
+	 * constant and would reject the larger request anyway. Shared by the batch
+	 * runtime check, the by-ids read route, Admin.php's `batchLimit` config (so
+	 * the client caps its chunk sizes to the same value), and Pro's restore
+	 * endpoint.
+	 */
+	public static function effective_batch_limit(): int {
+		return min( self::BATCH_LIMIT, max( 1, absint( apply_filters( 'wcabe_g2_batch_limit', self::BATCH_LIMIT ) ) ) );
+	}
 
 	public function register_routes(): void {
 		register_rest_route( $this->namespace, '/' . $this->rest_base, [
@@ -84,6 +100,32 @@ class Products_Controller extends \WP_REST_Controller {
 						'maximum'           => 50,
 						'sanitize_callback' => 'absint',
 						'validate_callback' => 'rest_validate_request_arg',
+					],
+				],
+			],
+		] );
+
+		register_rest_route( $this->namespace, '/' . $this->rest_base . '/by-ids', [
+			[
+				'methods'             => \WP_REST_Server::READABLE,
+				'callback'            => [ $this, 'get_items_by_ids' ],
+				'permission_callback' => [ Permission_Helper::class, 'rest_permission_check' ],
+				'args'                => [
+					'ids' => [
+						'description'       => __( 'Product/variation IDs to fetch, as an array or CSV string.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'required'          => true,
+						// No 'type': the sanitizer accepts both an array and a CSV
+						// string, and declaring 'array' would reject the CSV form before
+						// the sanitizer ever ran. Normalised through the shared helper —
+						// intval + "> 0", NOT wp_parse_id_list()/absint: absint( -7 ) is
+						// 7, which would silently read an unrelated product (see
+						// Product_Helper::normalize_product_ids()).
+						'sanitize_callback' => static function ( $value ) {
+							$raw = is_array( $value )
+								? $value
+								: preg_split( '/[,\s]+/', (string) $value, -1, PREG_SPLIT_NO_EMPTY );
+							return Product_Helper::normalize_product_ids( is_array( $raw ) ? $raw : [] );
+						},
 					],
 				],
 			],
@@ -155,6 +197,8 @@ class Products_Controller extends \WP_REST_Controller {
 	 * @return \WP_REST_Response
 	 */
 	public function get_items( $request ): \WP_REST_Response {
+		$this->raise_resource_limits();
+
 		$page     = absint( $request->get_param( 'page' ) ) ?: 1;
 		// Clamped again here (the schema's sanitize_callback already ran) because
 		// get_items() must hold the bound for any caller, including internal
@@ -325,7 +369,11 @@ class Products_Controller extends \WP_REST_Controller {
 		if ( is_array( $attribute_filter ) && ! empty( $attribute_filter ) ) {
 			$sanitized = [];
 			foreach ( $attribute_filter as $slug => $ids_string ) {
-				$sanitized_slug = sanitize_key( $slug );
+				// sanitize_text_field(), not sanitize_key(): WC registers non-Latin
+				// attribute names verbatim (e.g. `pa_цвет`), which sanitize_key()
+				// would collapse to `pa_`. This enforces the pa_* shape only;
+				// existence is gated in Product_Service via taxonomy_exists().
+				$sanitized_slug = sanitize_text_field( (string) $slug );
 				// Only allow pa_* taxonomy slugs.
 				if ( strncmp( $sanitized_slug, 'pa_', 3 ) !== 0 ) {
 					continue;
@@ -348,8 +396,9 @@ class Products_Controller extends \WP_REST_Controller {
 		 */
 		$filters = apply_filters( 'wcabe_g2_rest_request_filters', $filters, $request );
 
-		// Server-side sort. Whitelisted at the schema level (orderby: id|menu_order);
-		// the service maps these to WC/WP_Query orderby values.
+		// Server-side sort. Whitelisted by validate_orderby() against the service's
+		// sort-spec table (Product_Service::get_sortable_columns()) at request time;
+		// the service applies it through a posts_clauses ORDER BY override.
 		$orderby = (string) $request->get_param( 'orderby' );
 		$order   = (string) $request->get_param( 'order' );
 
@@ -364,6 +413,31 @@ class Products_Controller extends \WP_REST_Controller {
 	}
 
 	/**
+	 * Targeted read of exact rows, independent of the active filters/pagination.
+	 *
+	 * Serves the failed-chunk reconcile: after a timed-out/500 batch chunk the
+	 * client verifies the chunk's ids against authoritative rows, so the fetch
+	 * must not depend on whether a committed row still matches the active filter.
+	 * Deleted/unknown ids are simply ABSENT from the response (no 404 semantics);
+	 * the client infers deletion. Capped at BATCH_LIMIT ids — the raw constant,
+	 * not effective_batch_limit(): a lowered WRITE ceiling has no reason to
+	 * shrink this read, and a failed chunk can never exceed the schema max.
+	 *
+	 * @param \WP_REST_Request $request
+	 * @return \WP_REST_Response
+	 */
+	public function get_items_by_ids( $request ): \WP_REST_Response {
+		$this->raise_resource_limits();
+
+		$ids = $request->get_param( 'ids' );
+
+		$service  = new Product_Service();
+		$products = $service->get_products_by_ids( is_array( $ids ) ? $ids : [], self::BATCH_LIMIT );
+
+		return rest_ensure_response( [ 'products' => $products ] );
+	}
+
+	/**
 	 * @param \WP_REST_Request $request
 	 * @return \WP_REST_Response
 	 */
@@ -374,7 +448,7 @@ class Products_Controller extends \WP_REST_Controller {
 			return rest_ensure_response( [ 'results' => [] ] );
 		}
 
-		$limit = max( 1, absint( apply_filters( 'wcabe_g2_batch_limit', self::BATCH_LIMIT ) ) );
+		$limit = self::effective_batch_limit();
 
 		if ( count( $products ) > $limit ) {
 			return new \WP_REST_Response(
@@ -386,6 +460,14 @@ class Products_Controller extends \WP_REST_Controller {
 						$limit,
 						count( $products )
 					),
+					// Canonical WP error `data` shape, carrying the CURRENT limit: the
+					// client's localized batchLimit is a page-load snapshot, so it adopts
+					// this value and re-chunks the retry below it (saveBatch.ts) instead
+					// of failing identically forever when the filter lowered mid-session.
+					'data'    => [
+						'status' => 400,
+						'limit'  => $limit,
+					],
 				],
 				400
 			);
@@ -423,6 +505,33 @@ class Products_Controller extends \WP_REST_Controller {
 	}
 
 	/**
+	 * `orderby` validate_callback: accepted values are the live sort-spec ids
+	 * (Product_Service::get_sortable_columns()). Kept out of the schema `enum` on
+	 * purpose — see the arg definition in get_collection_params().
+	 *
+	 * @param mixed            $value   Raw request value.
+	 * @param \WP_REST_Request $request Incoming request.
+	 * @param string           $param   Parameter name.
+	 * @return true|\WP_Error
+	 */
+	public static function validate_orderby( $value, \WP_REST_Request $request, string $param ) {
+		$columns = Product_Service::get_sortable_columns();
+		if ( is_string( $value ) && in_array( $value, $columns, true ) ) {
+			return true;
+		}
+		return new \WP_Error(
+			'rest_invalid_param',
+			sprintf(
+				/* translators: 1: parameter name, 2: comma-separated accepted values */
+				__( '%1$s is not one of %2$s.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				$param,
+				implode( ', ', $columns )
+			),
+			[ 'status' => 400 ]
+		);
+	}
+
+	/**
 	 * @return array
 	 */
 	public function get_collection_params(): array {
@@ -457,7 +566,16 @@ class Products_Controller extends \WP_REST_Controller {
 				'description'       => __( 'Server-side sort column.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'              => 'string',
 				'default'           => 'id',
-				'enum'              => [ 'id', 'menu_order' ],
+				// Validated at REQUEST time, not as a schema `enum` captured at route
+				// registration: get_sortable_columns() runs the wcabe_g2_sort_specs
+				// filter, and an extension's specs can be derived from configuration
+				// (Pro's ACF discovery). An eager enum would (a) pay that derivation on
+				// every REST request site-wide — rest_api_init registers every route
+				// for every request — and (b) publish the derived ids (field names,
+				// meta keys) in the unauthenticated REST index. The accepted set is
+				// still exactly get_sortable_columns(), read live, so schema and
+				// service cannot drift.
+				'validate_callback' => [ self::class, 'validate_orderby' ],
 			],
 			'order' => [
 				'description'       => __( 'Server-side sort direction.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),

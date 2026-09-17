@@ -40,6 +40,7 @@ class WP_Save_Hooks_Handler {
 	 */
 	private const CORE_POST_FIELDS_PRODUCT = [
 		'name',
+		'slug',
 		'status',
 		'menu_order',
 		'description',

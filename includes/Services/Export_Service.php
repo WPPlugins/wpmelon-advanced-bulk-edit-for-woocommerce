@@ -14,6 +14,26 @@ defined( 'ABSPATH' ) || exit;
 class Export_Service {
 
 	/**
+	 * CSV field delimiter names mapped to their character. The REST layer and
+	 * frontend deal only in the names; the character mapping is private to
+	 * this service.
+	 */
+	public const DELIMITERS = [
+		'comma'     => ',',
+		'semicolon' => ';',
+		'tab'       => "\t",
+	];
+
+	/**
+	 * Active field delimiter character for the in-progress export, set by
+	 * begin_csv(). Instance state, matching the $pro_columns pattern below —
+	 * must be set before put_row() is called.
+	 *
+	 * @var string
+	 */
+	private string $delimiter = ',';
+
+	/**
 	 * Pro-contributed export columns, keyed by column key with label values.
 	 *
 	 * @var array<string, string>
@@ -49,6 +69,7 @@ class Export_Service {
 		'thumbnail_url'      => 'Image URL',
 		'gallery_thumbnail_urls' => 'Gallery URLs',
 		'name'               => 'Title',
+		'slug'               => 'Slug',
 		'sku'                => 'SKU',
 		'type'               => 'Type',
 		'status'             => 'Status',
@@ -96,10 +117,11 @@ class Export_Service {
 	 * @param array  $columns     Columns to include (keys from EXPORTABLE_COLUMNS). Empty = all.
 	 * @param bool   $include_bom Prepend UTF-8 BOM for Excel compatibility.
 	 * @param array  $units       Optional [ 'weight_unit' => 'kg', 'dimension_unit' => 'cm' ].
+	 * @param string $delimiter   Delimiter name from self::DELIMITERS. Unknown names fall back to comma.
 	 * @return string CSV content.
 	 * @throws \RuntimeException When the temporary stream cannot be opened, written, rewound or read.
 	 */
-	public function generate_csv( array $products, array $columns = [], bool $include_bom = true, array $units = [] ): string {
+	public function generate_csv( array $products, array $columns = [], bool $include_bom = true, array $units = [], string $delimiter = 'comma' ): string {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- php://temp is an in-memory PHP stream, not a filesystem operation. Used as the standard fputcsv() handle pattern for building CSV in memory; WP_Filesystem does not apply to memory streams.
 		$handle = fopen( 'php://temp', 'r+' );
 
@@ -108,7 +130,7 @@ class Export_Service {
 		}
 
 		try {
-			$resolved = $this->begin_csv( $handle, $columns, $include_bom, $units );
+			$resolved = $this->begin_csv( $handle, $columns, $include_bom, $units, $delimiter );
 			$this->write_rows( $handle, $products, $resolved );
 
 			if ( ! rewind( $handle ) ) {
@@ -143,10 +165,13 @@ class Export_Service {
 	 * @param array    $columns     Columns to include (keys from EXPORTABLE_COLUMNS). Empty = all.
 	 * @param bool     $include_bom Prepend UTF-8 BOM for Excel compatibility.
 	 * @param array    $units       Optional [ 'weight_unit' => 'kg', 'dimension_unit' => 'cm' ].
+	 * @param string   $delimiter   Delimiter name from self::DELIMITERS. Unknown names fall back to comma.
 	 * @return array Resolved column keys. Pass these to every write_rows() call.
 	 * @throws \RuntimeException When a write fails (e.g. the temp stream's backing disk is full).
 	 */
-	public function begin_csv( $handle, array $columns = [], bool $include_bom = true, array $units = [] ): array {
+	public function begin_csv( $handle, array $columns = [], bool $include_bom = true, array $units = [], string $delimiter = 'comma' ): array {
+		$this->delimiter = self::DELIMITERS[ $delimiter ] ?? self::DELIMITERS['comma'];
+
 		/**
 		 * Allow extensions (Pro) to declare additional export columns.
 		 *
@@ -272,7 +297,7 @@ class Export_Service {
 	 * @throws \RuntimeException When the write fails.
 	 */
 	private function put_row( $handle, array $row ): void {
-		if ( false === fputcsv( $handle, $row, ',', '"', '\\' ) ) {
+		if ( false === fputcsv( $handle, $row, $this->delimiter, '"', '\\' ) ) {
 			throw new \RuntimeException( 'Unable to write a CSV row.' );
 		}
 	}

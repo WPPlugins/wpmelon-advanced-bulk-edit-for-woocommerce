@@ -84,6 +84,13 @@ class Admin {
 			'dimensionUnit'     => get_option( 'woocommerce_dimension_unit', 'cm' ),
 			'isPro'             => defined( 'WCABE_G2_PRO' ) && WCABE_G2_PRO,
 			'cogsEnabled'       => Helpers\Product_Helper::is_cogs_enabled(),
+			// Whether this site's woocommerce_stock_amount filter truncates a
+			// decimal stock quantity to a whole number (true on a default
+			// install). The client only shows the decimal-truncation warning
+			// when this is exactly true — a false positive on a float-stock
+			// store risks a user re-entering data and losing the fractional
+			// part for real, so "unknown" (absent) defaults to no warning.
+			'stockAmountIsInteger' => Helpers\Product_Helper::is_stock_amount_integer(),
 			// URL protocols the server will accept for the Product URL field.
 			// Localized rather than hardcoded client-side because
 			// wp_allowed_protocols() is filterable — a site that adds a scheme must
@@ -96,10 +103,20 @@ class Admin {
 			// site that LOWERS wcabe_g2_max_per_page never shows a size the products
 			// route would silently reduce.
 			'maxPageSize'       => Helpers\Page_Size_Helper::get_max(),
+			// Effective batch-save ceiling (min of BATCH_LIMIT and the
+			// wcabe_g2_batch_limit filter) — the client caps its save/restore
+			// chunk sizes to this so a lowered limit never 400s a chunk.
+			'batchLimit'        => REST\Products_Controller::effective_batch_limit(),
 			// Variable-capable type slugs ('variable' + registered WC_Product_Variable
 			// subclasses, e.g. 'variable-subscription') so the frontend's expand /
 			// "Varies" / variation gates match the backend's (#137).
 			'variableProductTypes' => Services\Product_Service::get_variable_product_types(),
+			// Every accepted REST `orderby` value (the sort-spec table, extension
+			// entries included). The client's built-in list covers Free's columns;
+			// this is how a persisted sort on a Pro/extension column is recognised
+			// at store hydration, BEFORE Pro's bundle has registered it — otherwise
+			// the first fetch goes out in default order and is refetched (#223).
+			'serverSortableColumns' => Services\Product_Service::get_sortable_columns(),
 			'attributesSchema'  => Services\Attribute_Service::get_attribute_schema(),
 			// Shipping classes as [ slug, name ]. Localized rather than fetched
 			// because the grid cell editor, the bulk-edit field and the paste
