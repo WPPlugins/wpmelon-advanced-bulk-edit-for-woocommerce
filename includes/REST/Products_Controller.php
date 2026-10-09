@@ -7,6 +7,7 @@
 
 namespace WCABE_G2\REST;
 
+use WCABE_G2\Helpers\Html_Loss_Detector;
 use WCABE_G2\Helpers\Page_Size_Helper;
 use WCABE_G2\Helpers\Permission_Helper;
 use WCABE_G2\Helpers\Product_Helper;
@@ -24,6 +25,15 @@ class Products_Controller extends \WP_REST_Controller {
 	 * Maximum number of products per batch request.
 	 */
 	const BATCH_LIMIT = 100;
+
+	/**
+	 * Request param carrying the server-sort direction. Deliberately not `order`:
+	 * third-party code on real sites treats any `?order=<x>` as an order id and
+	 * redirects the request to its edit screen, so an ascending sort came back as
+	 * wp-admin HTML (#254). `order` stays accepted as a legacy alias — see
+	 * resolve_sort_direction().
+	 */
+	const SORT_DIR_PARAM = 'sort_dir';
 
 	protected $namespace = 'wcabe/g2';
 	protected $rest_base = 'products';
@@ -43,12 +53,46 @@ class Products_Controller extends \WP_REST_Controller {
 	}
 
 	public function register_routes(): void {
+		// Built once: it runs `wcabe_g2_rest_query_args` on every REST request.
+		$collection_params = $this->get_collection_params();
+
 		register_rest_route( $this->namespace, '/' . $this->rest_base, [
 			[
 				'methods'             => \WP_REST_Server::READABLE,
 				'callback'            => [ $this, 'get_items' ],
 				'permission_callback' => [ Permission_Helper::class, 'rest_permission_check' ],
-				'args'                => $this->get_collection_params(),
+				'args'                => $collection_params,
+			],
+		] );
+
+		// The "with variations" row count for a filter set (#274), split from the
+		// products list so page and sort changes do not re-run it.
+		register_rest_route( $this->namespace, '/' . $this->rest_base . '/variation-count', [
+			[
+				'methods'             => \WP_REST_Server::READABLE,
+				'callback'            => [ $this, 'get_variation_count' ],
+				'permission_callback' => [ Permission_Helper::class, 'rest_permission_check' ],
+				'args'                => $this->get_filter_params( $collection_params ),
+			],
+		] );
+
+		// Pre-Apply preview for the description dialog (#248): runs the same
+		// sanitiser the save runs, as the requesting user, so the dialog can list
+		// what WordPress will remove before the value is staged. Read-only.
+		register_rest_route( $this->namespace, '/' . $this->rest_base . '/sanitize-html', [
+			[
+				'methods'             => \WP_REST_Server::CREATABLE,
+				'callback'            => [ $this, 'sanitize_html' ],
+				'permission_callback' => [ Permission_Helper::class, 'rest_permission_check' ],
+				'args'                => [
+					// No sanitize_callback: the raw submitted HTML is the input under test.
+					'value' => [
+						'description'       => __( 'Description HTML to sanitise.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'required'          => true,
+						'type'              => 'string',
+						'validate_callback' => 'rest_validate_request_arg',
+					],
+				],
 			],
 		] );
 
@@ -193,10 +237,33 @@ class Products_Controller extends \WP_REST_Controller {
 	}
 
 	/**
+	 * Preview what saving this description HTML would store (#248).
+	 *
 	 * @param \WP_REST_Request $request
-	 * @return \WP_REST_Response
+	 * @return \WP_REST_Response `{ sanitized, losses: [{ type, tag, attribute, detail, message }] }`.
 	 */
-	public function get_items( $request ): \WP_REST_Response {
+	public function sanitize_html( $request ): \WP_REST_Response {
+		$result = Product_Service::sanitize_description_html( (string) $request->get_param( 'value' ) );
+
+		$losses = [];
+		foreach ( $result['losses'] as $loss ) {
+			$losses[] = $loss + [ 'message' => Html_Loss_Detector::describe( [ $loss ] )[0] ];
+		}
+
+		return new \WP_REST_Response(
+			[
+				'sanitized' => $result['value'],
+				'losses'    => $losses,
+			],
+			200
+		);
+	}
+
+	/**
+	 * @param \WP_REST_Request $request
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	public function get_items( $request ) {
 		$this->raise_resource_limits();
 
 		$page     = absint( $request->get_param( 'page' ) ) ?: 1;
@@ -205,8 +272,88 @@ class Products_Controller extends \WP_REST_Controller {
 		// dispatches that build a request without the registered schema.
 		$per_page = Page_Size_Helper::clamp( $request->get_param( 'per_page' ) );
 		$include_variations = (bool) $request->get_param( 'include_variations' );
+		$filters            = self::build_filters( $request );
 
-		// Build filters array from request params.
+		// Server-side sort. Whitelisted by validate_orderby() against the service's
+		// sort-spec table (Product_Service::get_sortable_columns()) at request time;
+		// the service applies it through a posts_clauses ORDER BY override.
+		$orderby = (string) $request->get_param( 'orderby' );
+		$order   = self::resolve_sort_direction( $request );
+
+		$service = new Product_Service();
+		try {
+			$data = $service->get_products( $page, $per_page, $include_variations, $filters, $orderby, $order );
+		} catch ( \RuntimeException $e ) {
+			return self::query_scope_lost_error( $e );
+		}
+
+		$response = rest_ensure_response( $data );
+		$response->header( 'X-WP-Total', (string) $data['total'] );
+		$response->header( 'X-WP-TotalPages', (string) $data['total_pages'] );
+
+		return $response;
+	}
+
+	/**
+	 * The variation rows the grid adds across all matching pages when variations
+	 * are interleaved (#274). Split from get_items() because it re-runs the
+	 * filtered query unpaginated: the client asks once per filter set, not once
+	 * per page or sort.
+	 *
+	 * `variation_count` is null when the `wcabe_g2_compute_variation_total` filter
+	 * switches the count off.
+	 *
+	 * @param \WP_REST_Request $request
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	public function get_variation_count( $request ) {
+		$this->raise_resource_limits();
+
+		$service = new Product_Service();
+		try {
+			$count = $service->get_variation_count( self::build_filters( $request ) );
+		} catch ( \RuntimeException $e ) {
+			return self::query_scope_lost_error( $e );
+		}
+
+		return rest_ensure_response( [
+			'variation_count' => null === $count ? null : $count['variation_count'],
+			'is_approximate'  => null === $count ? false : $count['is_approximate'],
+		] );
+	}
+
+	/**
+	 * The service refuses to return a result set whose filters/sort it could not
+	 * enforce (its query marker was stripped by another plugin). Surface that as an
+	 * explicit error instead of a PHP fatal, so the grid shows a message rather
+	 * than an unfiltered catalogue or a blank 500.
+	 *
+	 * @param \RuntimeException $e
+	 * @return \WP_Error
+	 */
+	private static function query_scope_lost_error( \RuntimeException $e ): \WP_Error {
+		return new \WP_Error(
+			'wcabe_g2_query_scope_lost',
+			__( 'The product query could not be filtered because another plugin altered it. Check for plugins that rewrite WooCommerce product queries.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			[
+				'status' => 500,
+				'detail' => $e->getMessage(),
+			]
+		);
+	}
+
+	/**
+	 * Build the service's filters array from the request params. The one reader
+	 * of filter params: the products list, the variation count and the CSV export
+	 * (Export_Controller::extract_filters()) all call it, so all three apply the
+	 * same filter set. The export once kept its own copy, which silently dropped
+	 * the ID and description filters (#275). Static so the export controller can
+	 * call it without an instance.
+	 *
+	 * @param \WP_REST_Request $request
+	 * @return array
+	 */
+	public static function build_filters( \WP_REST_Request $request ): array {
 		$filters = [];
 
 		$search_name = $request->get_param( 'search_name' );
@@ -239,7 +386,9 @@ class Products_Controller extends \WP_REST_Controller {
 		if ( ! empty( $id_value ) ) {
 			// Do not apply sanitize_text_field to id_operator — it HTML-encodes
 			// `<` and `>`, which breaks the operator whitelist in Product_Service.
-			// The REST schema's enum already validates the value.
+			// The schema enum is NOT enforced (the arg has its own sanitize_callback
+			// and no validate_callback); Product_Service's whitelist is what rejects
+			// an unknown operator, falling back to '='.
 			$filters['id_operator'] = $request->get_param( 'id_operator' ) ?: '=';
 			$filters['id_value']    = sanitize_text_field( $id_value );
 		}
@@ -262,8 +411,9 @@ class Products_Controller extends \WP_REST_Controller {
 		// value would otherwise slip through as "no filter".
 		$category = $request->get_param( 'category' );
 		if ( null !== $category && '' !== $category ) {
-			$category_ids        = array_filter( array_map( 'absint', explode( ',', $category ) ) );
-			$filters['category'] = empty( $category_ids ) ? [ 0 ] : $category_ids;
+			$category_ids                 = array_filter( array_map( 'absint', explode( ',', $category ) ) );
+			$filters['category']          = empty( $category_ids ) ? [ 0 ] : $category_ids;
+			$filters['category_operator'] = $request->get_param( 'category_operator' ) ?: 'in';
 		}
 
 		$tag = $request->get_param( 'tag' );
@@ -394,22 +544,7 @@ class Products_Controller extends \WP_REST_Controller {
 		 * @param array            $filters Sanitized filter array.
 		 * @param \WP_REST_Request $request Incoming request.
 		 */
-		$filters = apply_filters( 'wcabe_g2_rest_request_filters', $filters, $request );
-
-		// Server-side sort. Whitelisted by validate_orderby() against the service's
-		// sort-spec table (Product_Service::get_sortable_columns()) at request time;
-		// the service applies it through a posts_clauses ORDER BY override.
-		$orderby = (string) $request->get_param( 'orderby' );
-		$order   = (string) $request->get_param( 'order' );
-
-		$service = new Product_Service();
-		$data = $service->get_products( $page, $per_page, $include_variations, $filters, $orderby, $order );
-
-		$response = rest_ensure_response( $data );
-		$response->header( 'X-WP-Total', (string) $data['total'] );
-		$response->header( 'X-WP-TotalPages', (string) $data['total_pages'] );
-
-		return $response;
+		return apply_filters( 'wcabe_g2_rest_request_filters', $filters, $request );
 	}
 
 	/**
@@ -509,12 +644,25 @@ class Products_Controller extends \WP_REST_Controller {
 	 * (Product_Service::get_sortable_columns()). Kept out of the schema `enum` on
 	 * purpose — see the arg definition in get_collection_params().
 	 *
+	 * Shared by the products, variations and export routes. WordPress validates
+	 * args BEFORE it runs `permission_callback` (WP_REST_Server::dispatch() →
+	 * has_valid_params(), and respond_to_request() skips the permission check
+	 * once validation has failed), so for a caller without the capability this
+	 * defers to the route's Permission_Helper::rest_permission_check() — the
+	 * same can_manage() test — which answers 403. Otherwise a logged-out request
+	 * would get the 400 below, listing every sortable id (Pro's ACF field names
+	 * and custom meta keys included), and would run the spec derivation.
+	 *
 	 * @param mixed            $value   Raw request value.
 	 * @param \WP_REST_Request $request Incoming request.
 	 * @param string           $param   Parameter name.
 	 * @return true|\WP_Error
 	 */
 	public static function validate_orderby( $value, \WP_REST_Request $request, string $param ) {
+		if ( ! Permission_Helper::can_manage() ) {
+			return true;
+		}
+
 		$columns = Product_Service::get_sortable_columns();
 		if ( is_string( $value ) && in_array( $value, $columns, true ) ) {
 			return true;
@@ -528,6 +676,175 @@ class Products_Controller extends \WP_REST_Controller {
 				implode( ', ', $columns )
 			),
 			[ 'status' => 400 ]
+		);
+	}
+
+	/**
+	 * The server-sort direction of a products / variations / export request:
+	 * SORT_DIR_PARAM when the caller sent a value, else the legacy `order` (#254).
+	 *
+	 * "Sent a value" is a non-empty string, not has_param(): an explicit JSON
+	 * `null` skips WordPress's validation (it only validates non-null params) and
+	 * is then sanitized to '', and must not shadow a valid `order`. SORT_DIR_PARAM
+	 * has NO default on any route (see sort_dir_arg()) — a default would make it
+	 * read non-empty on every request and always shadow `order`, which keeps its
+	 * 'desc' default. Outside a real dispatch (tests calling a controller with a
+	 * raw request) neither has a default and this returns '', which the service
+	 * reads as the default sort.
+	 *
+	 * @param \WP_REST_Request $request Incoming request.
+	 * @return string 'asc', 'desc', or '' when neither param carries a value.
+	 */
+	public static function resolve_sort_direction( \WP_REST_Request $request ): string {
+		$direction = self::sent_sort_dir( $request );
+		return '' !== $direction ? $direction : (string) $request->get_param( 'order' );
+	}
+
+	/**
+	 * The caller's SORT_DIR_PARAM value, or '' when it carries none (absent, null,
+	 * empty, or not a string — the last two are rejected by its own validation).
+	 *
+	 * @param \WP_REST_Request $request Incoming request.
+	 * @return string
+	 */
+	private static function sent_sort_dir( \WP_REST_Request $request ): string {
+		$value = $request->get_param( self::SORT_DIR_PARAM );
+		return is_string( $value ) ? $value : '';
+	}
+
+	/**
+	 * Arg definition of `category_operator`, shared by the products and export routes
+	 * (#147). NO `default`: the controllers read it only next to a present `category`
+	 * and fall back to 'in' themselves. Validation is wired explicitly because an arg
+	 * with its own sanitize_callback gets no schema validation from core, so an unknown
+	 * mode is a 400 rather than a silent flip to the other set.
+	 *
+	 * @return array
+	 */
+	public static function category_operator_arg(): array {
+		return [
+			'description'       => __( 'Category filter mode: in (products in any of the categories, the default) or not_in (products in none of them).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			'type'              => 'string',
+			'enum'              => Product_Service::CATEGORY_OPERATORS,
+			'validate_callback' => 'rest_validate_request_arg',
+			'sanitize_callback' => 'sanitize_text_field',
+		];
+	}
+
+	/**
+	 * Arg definition of `id_operator`, shared by the products and export routes
+	 * (#275) so its sanitiser cannot drift between them: sanitize_text_field()
+	 * HTML-encodes `<` and `>`, which breaks the operator whitelist match in
+	 * Product_Service, so strings pass through untouched.
+	 *
+	 * @return array
+	 */
+	public static function id_operator_arg(): array {
+		return [
+			'description'       => __( 'ID filter operator: =, >, <, >=, <=, or expression.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			'type'              => 'string',
+			'default'           => '=',
+			'enum'              => [ '=', '>', '<', '>=', '<=', 'expression' ],
+			'sanitize_callback' => static function ( $value ) {
+				return is_string( $value ) ? $value : '=';
+			},
+		];
+	}
+
+	/**
+	 * Arg definition of a numeric range bound (price, COGS, stock quantity),
+	 * shared by the products and export routes (#279). The export once declared
+	 * these without a validator, so a non-numeric bound the grid rejects reached
+	 * Product_Service there and was coerced: (float) 'abc' is a COGS / stock
+	 * bound of 0, and wc_format_decimal() strips a price bound's non-digits.
+	 *
+	 * @param string $description     Arg description.
+	 * @param string $invalid_message Error message for a non-numeric value.
+	 * @return array
+	 */
+	public static function numeric_filter_arg( string $description, string $invalid_message ): array {
+		return [
+			'description'       => $description,
+			'type'              => 'string',
+			'sanitize_callback' => 'sanitize_text_field',
+			'validate_callback' => static function ( $value ) use ( $invalid_message ) {
+				if ( '' === $value ) {
+					return true;
+				}
+				return is_numeric( $value ) ? true : new \WP_Error( 'rest_invalid_param', $invalid_message );
+			},
+		];
+	}
+
+	/**
+	 * Arg definition of SORT_DIR_PARAM, shared by the products, variations and
+	 * export routes so the no-default rule cannot drift between them.
+	 *
+	 * NO `default`: resolve_sort_direction() falls back to the legacy `order` only
+	 * while SORT_DIR_PARAM reads empty. Validation is wired explicitly because an
+	 * arg with its own sanitize_callback gets no schema validation from core.
+	 *
+	 * @return array
+	 */
+	public static function sort_dir_arg(): array {
+		return [
+			'description'       => __( 'Server-side sort direction.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			'type'              => 'string',
+			'enum'              => [ 'asc', 'desc' ],
+			'validate_callback' => 'rest_validate_request_arg',
+			'sanitize_callback' => 'sanitize_text_field',
+		];
+	}
+
+	/**
+	 * Arg definition of the legacy `order` alias, shared by the same three routes.
+	 *
+	 * @return array
+	 */
+	public static function legacy_order_arg(): array {
+		return [
+			'description'       => __( 'Deprecated alias of sort_dir, used only when sort_dir is absent.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			'type'              => 'string',
+			'default'           => 'desc',
+			'enum'              => [ 'asc', 'desc' ],
+			'validate_callback' => [ self::class, 'validate_legacy_order' ],
+			'sanitize_callback' => 'sanitize_text_field',
+		];
+	}
+
+	/**
+	 * `order` validate_callback: the enum is enforced only while `order` is the
+	 * direction in use. When the caller also sent SORT_DIR_PARAM, `order` is
+	 * ignored by resolve_sort_direction(), so a stray value — e.g. third-party
+	 * code appending an `order` of its own, the #254 conflict class — must not
+	 * 400 an otherwise valid request. An invalid SORT_DIR_PARAM still fails on
+	 * its own validation.
+	 *
+	 * @param mixed            $value   Raw request value.
+	 * @param \WP_REST_Request $request Incoming request.
+	 * @param string           $param   Parameter name.
+	 * @return true|\WP_Error
+	 */
+	public static function validate_legacy_order( $value, \WP_REST_Request $request, string $param ) {
+		if ( '' !== self::sent_sort_dir( $request ) ) {
+			return true;
+		}
+		return rest_validate_request_arg( $value, $request, $param );
+	}
+
+	/**
+	 * The collection params minus paging, sort and include_variations: the filter
+	 * args alone, including any an extension adds through `wcabe_g2_rest_query_args`.
+	 * Used by the variation count, whose result depends on the filters only.
+	 *
+	 * @param array|null $collection_params get_collection_params(), when the caller
+	 *                                      already built it.
+	 * @return array
+	 */
+	public function get_filter_params( ?array $collection_params = null ): array {
+		return array_diff_key(
+			$collection_params ?? $this->get_collection_params(),
+			array_flip( [ 'page', 'per_page', 'include_variations', 'orderby', self::SORT_DIR_PARAM, 'order' ] )
 		);
 	}
 
@@ -577,12 +894,9 @@ class Products_Controller extends \WP_REST_Controller {
 				// service cannot drift.
 				'validate_callback' => [ self::class, 'validate_orderby' ],
 			],
-			'order' => [
-				'description'       => __( 'Server-side sort direction.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-				'type'              => 'string',
-				'default'           => 'desc',
-				'enum'              => [ 'asc', 'desc' ],
-			],
+			// Shared with the variations and export routes — see sort_dir_arg().
+			self::SORT_DIR_PARAM => self::sort_dir_arg(),
+			'order'              => self::legacy_order_arg(),
 			'search_name' => [
 				'description'       => __( 'Search by product name.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'              => 'string',
@@ -618,18 +932,7 @@ class Products_Controller extends \WP_REST_Controller {
 				'type'              => 'string',
 				'sanitize_callback' => 'sanitize_text_field',
 			],
-			'id_operator' => [
-				'description'       => __( 'ID filter operator: =, >, <, >=, <=, or expression.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-				'type'              => 'string',
-				'default'           => '=',
-				'enum'              => [ '=', '>', '<', '>=', '<=', 'expression' ],
-				'sanitize_callback' => function ( $value ) {
-					// sanitize_text_field HTML-encodes `<` and `>`, which breaks the
-					// operator whitelist match in Product_Service. The enum above
-					// already validates input, so we just pass strings through.
-					return is_string( $value ) ? $value : '=';
-				},
-			],
+			'id_operator' => self::id_operator_arg(),
 			'id_value' => [
 				'description'       => __( 'ID filter value. Single ID or expression (e.g. 100,200-300,450).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'              => 'string',
@@ -654,6 +957,7 @@ class Products_Controller extends \WP_REST_Controller {
 				'type'              => 'string',
 				'sanitize_callback' => 'sanitize_text_field',
 			],
+			'category_operator' => self::category_operator_arg(),
 			'tag' => [
 				'description'       => __( 'Comma-separated tag term IDs.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'              => 'string',
@@ -684,90 +988,30 @@ class Products_Controller extends \WP_REST_Controller {
 				'description' => __( 'Comma-separated shipping class slugs.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'        => 'string',
 			],
-			'price_min' => [
-				'description'       => __( 'Minimum price filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-				'type'              => 'string',
-				'sanitize_callback' => 'sanitize_text_field',
-				'validate_callback' => function( $value ) {
-					if ( '' === $value ) {
-						return true;
-					}
-					return is_numeric( $value ) ? true : new \WP_Error(
-						'rest_invalid_param',
-						__( 'Price must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
-					);
-				},
-			],
-			'price_max' => [
-				'description'       => __( 'Maximum price filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-				'type'              => 'string',
-				'sanitize_callback' => 'sanitize_text_field',
-				'validate_callback' => function( $value ) {
-					if ( '' === $value ) {
-						return true;
-					}
-					return is_numeric( $value ) ? true : new \WP_Error(
-						'rest_invalid_param',
-						__( 'Price must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
-					);
-				},
-			],
-			'cogs_min' => [
-				'description'       => __( 'Minimum Cost of Goods filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-				'type'              => 'string',
-				'sanitize_callback' => 'sanitize_text_field',
-				'validate_callback' => function( $value ) {
-					if ( '' === $value ) {
-						return true;
-					}
-					return is_numeric( $value ) ? true : new \WP_Error(
-						'rest_invalid_param',
-						__( 'Cost of Goods must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
-					);
-				},
-			],
-			'cogs_max' => [
-				'description'       => __( 'Maximum Cost of Goods filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-				'type'              => 'string',
-				'sanitize_callback' => 'sanitize_text_field',
-				'validate_callback' => function( $value ) {
-					if ( '' === $value ) {
-						return true;
-					}
-					return is_numeric( $value ) ? true : new \WP_Error(
-						'rest_invalid_param',
-						__( 'Cost of Goods must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
-					);
-				},
-			],
-			'stock_qty_min' => [
-				'description'       => __( 'Minimum stock quantity filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-				'type'              => 'string',
-				'sanitize_callback' => 'sanitize_text_field',
-				'validate_callback' => function( $value ) {
-					if ( '' === $value ) {
-						return true;
-					}
-					return is_numeric( $value ) ? true : new \WP_Error(
-						'rest_invalid_param',
-						__( 'Stock quantity must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
-					);
-				},
-			],
-			'stock_qty_max' => [
-				'description'       => __( 'Maximum stock quantity filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-				'type'              => 'string',
-				'sanitize_callback' => 'sanitize_text_field',
-				'validate_callback' => function( $value ) {
-					if ( '' === $value ) {
-						return true;
-					}
-					return is_numeric( $value ) ? true : new \WP_Error(
-						'rest_invalid_param',
-						__( 'Stock quantity must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
-					);
-				},
-			],
+			'price_min' => self::numeric_filter_arg(
+				__( 'Minimum price filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				__( 'Price must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+			),
+			'price_max' => self::numeric_filter_arg(
+				__( 'Maximum price filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				__( 'Price must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+			),
+			'cogs_min' => self::numeric_filter_arg(
+				__( 'Minimum Cost of Goods filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				__( 'Cost of Goods must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+			),
+			'cogs_max' => self::numeric_filter_arg(
+				__( 'Maximum Cost of Goods filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				__( 'Cost of Goods must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+			),
+			'stock_qty_min' => self::numeric_filter_arg(
+				__( 'Minimum stock quantity filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				__( 'Stock quantity must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+			),
+			'stock_qty_max' => self::numeric_filter_arg(
+				__( 'Maximum stock quantity filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				__( 'Stock quantity must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+			),
 			'menu_order_min' => [
 				'description'       => __( 'Minimum menu order filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'              => 'string',

@@ -1,0 +1,30 @@
+{
+  "assets/fonts/PlusJakartaSans-Variable.woff2": {
+    "file": "assets/PlusJakartaSans-Variable-BRvGyiPC.woff2",
+    "src": "assets/fonts/PlusJakartaSans-Variable.woff2"
+  },
+  "assets/src/components/description-editor/visual/index.ts": {
+    "file": "assets/index-CaANxnOP.js",
+    "name": "index",
+    "src": "assets/src/components/description-editor/visual/index.ts",
+    "isDynamicEntry": true,
+    "imports": [
+      "assets/src/main.tsx"
+    ]
+  },
+  "assets/src/main.tsx": {
+    "file": "assets/main-DzSOq8aw.js",
+    "name": "main",
+    "src": "assets/src/main.tsx",
+    "isEntry": true,
+    "dynamicImports": [
+      "assets/src/components/description-editor/visual/index.ts"
+    ],
+    "css": [
+      "assets/main-BpRwKrNL.css"
+    ],
+    "assets": [
+      "assets/PlusJakartaSans-Variable-BRvGyiPC.woff2"
+    ]
+  }
+}

@@ -107,6 +107,28 @@ class Attribute_Save_Handler {
 			return $errors;
 		}
 
+		// Fail closed when WooCommerce cannot round-trip this product's attributes:
+		// the save would rewrite them from WC's damaged read. Every attr_pa_* key is
+		// refused, including ones the schema no longer lists, so a stale request or
+		// a history restore gets an error instead of a silent skip.
+		$attr_keys = array_filter(
+			array_keys( $changes ),
+			static fn( $key ) => is_string( $key ) && 0 === strncmp( $key, 'attr_pa_', 8 )
+		);
+		if ( ! empty( $attr_keys ) ) {
+			$unsafe = Attribute_Service::unsafe_attribute_labels( $product );
+			if ( ! empty( $unsafe ) ) {
+				foreach ( $attr_keys as $data_key ) {
+					$errors[] = [
+						'field'   => $data_key,
+						'value'   => $changes[ $data_key ],
+						'message' => Attribute_Service::unsafe_attributes_message( $unsafe ),
+					];
+				}
+				return $errors;
+			}
+		}
+
 		$lookup = self::get_field_lookup();
 
 		foreach ( $changes as $data_key => $value ) {
@@ -195,6 +217,8 @@ class Attribute_Save_Handler {
 
 			$attr_def  = $lookup[ $data_key ];
 			$taxonomy  = $attr_def['taxonomy'];
+			// WC keys the map by sanitize_title( name ), not the raw taxonomy (#206).
+			$map_key   = Attribute_Service::attribute_key( $taxonomy );
 			$terms     = $value['terms'];
 			$visible   = isset( $value['visible'] ) ? (bool) $value['visible'] : true;
 			$variation = isset( $value['variation'] ) ? (bool) $value['variation'] : false;
@@ -204,7 +228,7 @@ class Attribute_Save_Handler {
 
 			if ( empty( $term_ids ) ) {
 				// No terms — remove the attribute from the product.
-				unset( $attributes[ $taxonomy ] );
+				unset( $attributes[ $map_key ] );
 				$modified = true;
 				continue;
 			}
@@ -212,8 +236,8 @@ class Attribute_Save_Handler {
 			// Create or update WC_Product_Attribute.
 			// Clone existing attributes so WC's set_prop() detects the change
 			// (it compares object identity via !==, not internal state).
-			if ( isset( $attributes[ $taxonomy ] ) && $attributes[ $taxonomy ] instanceof \WC_Product_Attribute ) {
-				$wc_attr = clone $attributes[ $taxonomy ];
+			if ( isset( $attributes[ $map_key ] ) && $attributes[ $map_key ] instanceof \WC_Product_Attribute ) {
+				$wc_attr = clone $attributes[ $map_key ];
 			} else {
 				$wc_attr = new \WC_Product_Attribute();
 				$wc_attr->set_id( wc_attribute_taxonomy_id_by_name( $taxonomy ) );
@@ -233,8 +257,8 @@ class Attribute_Save_Handler {
 			$wc_attr->set_visible( $visible );
 			$wc_attr->set_variation( $variation );
 
-			$attributes[ $taxonomy ] = $wc_attr;
-			$modified = true;
+			$attributes[ $map_key ] = $wc_attr;
+			$modified               = true;
 		}
 
 		if ( $modified ) {

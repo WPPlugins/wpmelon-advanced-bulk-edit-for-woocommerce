@@ -76,6 +76,13 @@ class User_Settings_Controller extends \WP_REST_Controller {
 				'default' => 'adaptive',
 				'enum'    => [ 'adaptive', '25', '50', '100' ],
 			],
+			// Last-used description dialog tab (#248). Mirrors
+			// DESCRIPTION_EDITOR_MODES in assets/src/types/api.ts.
+			'descriptionEditorMode' => [
+				'type'    => 'string',
+				'default' => 'visual',
+				'enum'    => [ 'visual', 'html' ],
+			],
 		];
 	}
 
@@ -203,7 +210,10 @@ class User_Settings_Controller extends \WP_REST_Controller {
 			$current['_rev'] = max( $incoming_rev, $stored_rev ?? 0 );
 		}
 
-		update_user_meta( get_current_user_id(), self::META_KEY, $current );
+		// wp_slash() cancels update_metadata()'s wp_unslash(); REST JSON params are
+		// unslashed, so a backslash in the filter draft would otherwise be dropped on
+		// every write (#240).
+		update_user_meta( get_current_user_id(), self::META_KEY, wp_slash( $current ) );
 
 		// Return SCHEMA-only settings (get_all strips _rev) so _rev never surfaces
 		// to the client as a setting (R8.1).

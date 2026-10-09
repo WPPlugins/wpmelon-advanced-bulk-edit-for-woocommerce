@@ -71,6 +71,8 @@ class Export_Service {
 		'name'               => 'Title',
 		'slug'               => 'Slug',
 		'sku'                => 'SKU',
+		// WooCommerce's own product CSV header, so the column maps on re-import (#250).
+		'global_unique_id'   => 'GTIN, UPC, EAN, or ISBN',
 		'type'               => 'Type',
 		'status'             => 'Status',
 		'regular_price'      => 'Regular Price',
@@ -255,6 +257,18 @@ class Export_Service {
 		$weight_unit    = $units['weight_unit'] ?? '';
 		$dimension_unit = $units['dimension_unit'] ?? '';
 
+		// Attribute headers use the SAME label derivation as the grid column
+		// header (Attribute_Service schema + the plugin's own translatable
+		// '(attr) %s' format — the PHP mirror of assets/src/types/attribute-header.ts,
+		// keep the two literals byte-equal), so a fresh export round-trips through Paste from
+		// Excel's exact-label auto-map under every locale (#243). NOT
+		// get_taxonomy()->label: WP sets that to labels->name, which WooCommerce
+		// registers as 'Product %s' — the header no longer matched the grid.
+		$attribute_labels = [];
+		foreach ( Attribute_Service::get_attribute_schema() as $attr ) {
+			$attribute_labels[ $attr['taxonomy'] ] = $attr['label'];
+		}
+
 		$headers = [];
 		foreach ( $columns as $col ) {
 			if ( isset( self::EXPORTABLE_COLUMNS[ $col ] ) ) {
@@ -267,8 +281,11 @@ class Export_Service {
 				}
 			} elseif ( strncmp( $col, 'attr_pa_', 8 ) === 0 ) {
 				$taxonomy = substr( $col, 5 ); // strip 'attr_' → 'pa_color'
-				$tax_obj  = get_taxonomy( $taxonomy );
-				$label    = '(attr) ' . ( $tax_obj ? $tax_obj->label : $col );
+				$label    = sprintf(
+					/* translators: %s: attribute name */
+					__( '(attr) %s', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+					$attribute_labels[ $taxonomy ] ?? $taxonomy
+				);
 			} elseif ( isset( $this->pro_columns[ $col ] ) ) {
 				$label = $this->pro_columns[ $col ];
 			} else {

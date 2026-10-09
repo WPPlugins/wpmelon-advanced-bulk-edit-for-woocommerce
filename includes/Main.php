@@ -41,6 +41,9 @@ class Main {
 		// Debug tracing — appends server metrics to REST responses when enabled.
 		new Handlers\Debug_Trace_Handler();
 
+		// Page-cache opt-out — keeps cache plugins from serving stale REST responses.
+		new Handlers\Rest_Page_Cache_Handler();
+
 		// WordPress save-hook compatibility — Free feature, controlled by plugin setting.
 		new Handlers\WP_Save_Hooks_Handler();
 	}

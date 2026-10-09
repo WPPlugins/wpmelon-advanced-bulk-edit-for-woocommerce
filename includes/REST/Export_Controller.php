@@ -10,7 +10,6 @@ namespace WCABE_G2\REST;
 use WCABE_G2\Helpers\Permission_Helper;
 use WCABE_G2\Helpers\Product_Helper;
 use WCABE_G2\Services\Export_Service;
-use WCABE_G2\Services\Filter_Service;
 use WCABE_G2\Services\Product_Service;
 use WCABE_G2\Services\View_Service;
 
@@ -85,6 +84,24 @@ class Export_Controller extends \WP_REST_Controller {
 						'enum'              => array_merge( [ '' ], Product_Service::SKU_SEARCH_MODES ),
 						'sanitize_callback' => 'sanitize_text_field',
 					],
+					'search_description' => [
+						'description'       => __( 'Search by product description.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_text_field',
+					],
+					'search_short_description' => [
+						'description'       => __( 'Search by product short description.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_text_field',
+					],
+					// Shared with the products route — its sanitiser must not
+					// HTML-encode `<` / `>` (see Products_Controller::id_operator_arg()).
+					'id_operator'        => Products_Controller::id_operator_arg(),
+					'id_value'           => [
+						'description'       => __( 'ID filter value. Single ID or expression (e.g. 100,200-300,450).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_text_field',
+					],
 					'product_url_operator' => [
 						'description'       => __( 'Product URL filter operator.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'type'              => 'string',
@@ -103,6 +120,7 @@ class Export_Controller extends \WP_REST_Controller {
 						'type'              => 'string',
 						'sanitize_callback' => 'sanitize_text_field',
 					],
+					'category_operator'  => Products_Controller::category_operator_arg(),
 					'tag'                => [
 						'description'       => __( 'Comma-separated tag term IDs.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'type'              => 'string',
@@ -133,26 +151,24 @@ class Export_Controller extends \WP_REST_Controller {
 						'description' => __( 'Comma-separated shipping class slugs.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'type'        => 'string',
 					],
-					'price_min'          => [
-						'description'       => __( 'Minimum price.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-						'type'              => 'string',
-						'sanitize_callback' => 'sanitize_text_field',
-					],
-					'price_max'          => [
-						'description'       => __( 'Maximum price.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-						'type'              => 'string',
-						'sanitize_callback' => 'sanitize_text_field',
-					],
-					'stock_qty_min'      => [
-						'description'       => __( 'Minimum stock quantity filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-						'type'              => 'string',
-						'sanitize_callback' => 'sanitize_text_field',
-					],
-					'stock_qty_max'      => [
-						'description'       => __( 'Maximum stock quantity filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-						'type'              => 'string',
-						'sanitize_callback' => 'sanitize_text_field',
-					],
+					// Numeric range bounds share the grid's definitions so a non-numeric
+					// value is a 400 here too (see Products_Controller::numeric_filter_arg()).
+					'price_min'          => Products_Controller::numeric_filter_arg(
+						__( 'Minimum price filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						__( 'Price must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+					),
+					'price_max'          => Products_Controller::numeric_filter_arg(
+						__( 'Maximum price filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						__( 'Price must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+					),
+					'stock_qty_min'      => Products_Controller::numeric_filter_arg(
+						__( 'Minimum stock quantity filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						__( 'Stock quantity must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+					),
+					'stock_qty_max'      => Products_Controller::numeric_filter_arg(
+						__( 'Maximum stock quantity filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						__( 'Stock quantity must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+					),
 					'menu_order_min'     => [
 						'description'       => __( 'Minimum menu order filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'type'              => 'string',
@@ -181,16 +197,14 @@ class Export_Controller extends \WP_REST_Controller {
 							);
 						},
 					],
-					'cogs_min'           => [
-						'description'       => __( 'Minimum Cost of Goods filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-						'type'              => 'string',
-						'sanitize_callback' => 'sanitize_text_field',
-					],
-					'cogs_max'           => [
-						'description'       => __( 'Maximum Cost of Goods filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-						'type'              => 'string',
-						'sanitize_callback' => 'sanitize_text_field',
-					],
+					'cogs_min'           => Products_Controller::numeric_filter_arg(
+						__( 'Minimum Cost of Goods filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						__( 'Cost of Goods must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+					),
+					'cogs_max'           => Products_Controller::numeric_filter_arg(
+						__( 'Maximum Cost of Goods filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						__( 'Cost of Goods must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+					),
 					'manage_stock'       => [
 						'description'       => __( 'Comma-separated manage stock values (yes, no).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'type'              => 'string',
@@ -290,16 +304,10 @@ class Export_Controller extends \WP_REST_Controller {
 						// ids published in the REST index).
 						'validate_callback' => [ Products_Controller::class, 'validate_orderby' ],
 					],
-					'order'              => [
-						'description'       => __( 'Server-side sort direction.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-						'type'              => 'string',
-						'default'           => 'desc',
-						'enum'              => [ 'asc', 'desc' ],
-						// Same reason as `delimiter` below: a hand-registered arg gets no
-						// default validate_callback, so the enum needs this to be enforced.
-						'validate_callback' => 'rest_validate_request_arg',
-						'sanitize_callback' => 'sanitize_text_field',
-					],
+					// Shared with the products and variations routes — see
+					// Products_Controller::sort_dir_arg().
+					Products_Controller::SORT_DIR_PARAM => Products_Controller::sort_dir_arg(),
+					'order'              => Products_Controller::legacy_order_arg(),
 					'delimiter'          => [
 						'description'       => __( 'CSV field delimiter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'type'              => 'string',
@@ -459,7 +467,7 @@ class Export_Controller extends \WP_REST_Controller {
 		// filtered path sorts server-side — a product_ids export keeps the caller's
 		// order, which the client already builds from the grid's display order (#225).
 		$orderby = (string) $request->get_param( 'orderby' );
-		$order   = (string) $request->get_param( 'order' );
+		$order   = Products_Controller::resolve_sort_direction( $request );
 
 		$units = [
 			'weight_unit'    => $request->get_param( 'weight_unit' ),
@@ -512,9 +520,11 @@ class Export_Controller extends \WP_REST_Controller {
 	}
 
 	/**
-	 * Extract filter parameters from the request.
+	 * The export's filter set: the grid's own builder, so a filtered export
+	 * applies exactly the filters the grid applies. A hand-kept copy here once
+	 * silently dropped the ID and description filters (#275).
 	 *
-	 * Protected rather than private as a TEST SEAM: export() itself ends in
+	 * Protected rather than inlined as a TEST SEAM: export() itself ends in
 	 * exit(), so it cannot run under PHPUnit — a test subclass exposes this
 	 * method instead, which is what keeps the filter→CSV bridge covered.
 	 *
@@ -522,177 +532,7 @@ class Export_Controller extends \WP_REST_Controller {
 	 * @return array
 	 */
 	protected function extract_filters( \WP_REST_Request $request ): array {
-		$filters = [];
-
-		$search_name = $request->get_param( 'search_name' );
-		if ( ! empty( $search_name ) ) {
-			$filters['search_name'] = sanitize_text_field( $search_name );
-		}
-		$search_name_mode = $request->get_param( 'search_name_mode' );
-		if ( in_array( $search_name_mode, Product_Service::TITLE_SEARCH_MODES, true ) ) {
-			$filters['search_name_mode'] = $search_name_mode;
-		}
-		// Strict '' test, not empty(): "0" is a valid SKU.
-		$search_sku = sanitize_text_field( (string) $request->get_param( 'search_sku' ) );
-		if ( '' !== $search_sku ) {
-			$filters['search_sku'] = $search_sku;
-		}
-		$search_sku_mode = $request->get_param( 'search_sku_mode' );
-		if ( in_array( $search_sku_mode, Product_Service::SKU_SEARCH_MODES, true ) ) {
-			$filters['search_sku_mode'] = $search_sku_mode;
-		}
-
-		// Product URL filter. Deliberately NOT gated on a non-empty value — the
-		// is_empty / is_not_empty operators are effective with none.
-		// Mirrors Products_Controller::get_items(); keep the two in step.
-		$product_url_operator = $request->get_param( 'product_url_operator' ) ?: 'contains';
-		$product_url_value    = View_Service::sanitize_url_filter_value( $request->get_param( 'product_url_value' ) ?? '' );
-		if ( Product_Service::product_url_filter_is_effective( $product_url_operator, $product_url_value ) ) {
-			$filters['product_url_operator'] = $product_url_operator;
-			$filters['product_url_value']    = $product_url_value;
-		}
-
-		// Term-ID filters. A param that is PRESENT but parses to zero valid IDs must match
-		// NOTHING (the [0] sentinel — no term has ID 0), not drop the filter: an export
-		// that silently widens back to the whole catalog is the worse failure. The presence
-		// test is deliberately `'' !==` rather than `! empty()` — empty('0') is true, so the
-		// single most likely corrupt value would otherwise slip through as "no filter".
-		// Mirrors Products_Controller::get_items(); keep the two in step.
-		$category = $request->get_param( 'category' );
-		if ( null !== $category && '' !== $category ) {
-			$category_ids        = array_filter( array_map( 'absint', explode( ',', $category ) ) );
-			$filters['category'] = empty( $category_ids ) ? [ 0 ] : $category_ids;
-		}
-
-		$tag = $request->get_param( 'tag' );
-		if ( null !== $tag && '' !== $tag ) {
-			$tag_ids        = array_filter( array_map( 'absint', explode( ',', $tag ) ) );
-			$filters['tag'] = empty( $tag_ids ) ? [ 0 ] : $tag_ids;
-		}
-
-		$type = $request->get_param( 'type' );
-		if ( ! empty( $type ) ) {
-			$filters['type'] = array_filter( array_map( 'sanitize_text_field', explode( ',', $type ) ) );
-		}
-
-		$status = $request->get_param( 'status' );
-		if ( ! empty( $status ) ) {
-			$filters['status'] = array_filter( array_map( 'sanitize_text_field', explode( ',', $status ) ) );
-		}
-
-		$stock_status = $request->get_param( 'stock_status' );
-		if ( ! empty( $stock_status ) ) {
-			$filters['stock_status'] = array_filter( array_map( 'sanitize_text_field', explode( ',', $stock_status ) ) );
-		}
-
-		$filters = Filter_Service::apply_shipping_class_param(
-			$request->get_param( 'shipping_class' ),
-			$filters
-		);
-
-		$price_min = $request->get_param( 'price_min' );
-		if ( null !== $price_min && '' !== $price_min ) {
-			$filters['price_min'] = sanitize_text_field( $price_min );
-		}
-
-		$price_max = $request->get_param( 'price_max' );
-		if ( null !== $price_max && '' !== $price_max ) {
-			$filters['price_max'] = sanitize_text_field( $price_max );
-		}
-
-		// Cost of Goods range — gated so a stale param can't trigger the COGS query
-		// path when the feature is off (matches Products_Controller).
-		if ( Product_Helper::is_cogs_enabled() ) {
-			$cogs_min = $request->get_param( 'cogs_min' );
-			if ( null !== $cogs_min && '' !== $cogs_min ) {
-				$filters['cogs_min'] = sanitize_text_field( $cogs_min );
-			}
-
-			$cogs_max = $request->get_param( 'cogs_max' );
-			if ( null !== $cogs_max && '' !== $cogs_max ) {
-				$filters['cogs_max'] = sanitize_text_field( $cogs_max );
-			}
-		}
-
-		$stock_qty_min = $request->get_param( 'stock_qty_min' );
-		if ( null !== $stock_qty_min && '' !== $stock_qty_min ) {
-			$filters['stock_qty_min'] = sanitize_text_field( $stock_qty_min );
-		}
-
-		$stock_qty_max = $request->get_param( 'stock_qty_max' );
-		if ( null !== $stock_qty_max && '' !== $stock_qty_max ) {
-			$filters['stock_qty_max'] = sanitize_text_field( $stock_qty_max );
-		}
-
-		$menu_order_min = $request->get_param( 'menu_order_min' );
-		if ( null !== $menu_order_min && '' !== $menu_order_min ) {
-			$filters['menu_order_min'] = sanitize_text_field( $menu_order_min );
-		}
-
-		$menu_order_max = $request->get_param( 'menu_order_max' );
-		if ( null !== $menu_order_max && '' !== $menu_order_max ) {
-			$filters['menu_order_max'] = sanitize_text_field( $menu_order_max );
-		}
-
-		$manage_stock = $request->get_param( 'manage_stock' );
-		if ( ! empty( $manage_stock ) ) {
-			$filters['manage_stock'] = array_filter( array_map( 'sanitize_text_field', explode( ',', $manage_stock ) ) );
-		}
-
-		$backorders = $request->get_param( 'backorders' );
-		if ( ! empty( $backorders ) ) {
-			$filters['backorders'] = array_filter( array_map( 'sanitize_text_field', explode( ',', $backorders ) ) );
-		}
-
-		$date_params = [
-			'date_created_after',
-			'date_created_before',
-			'date_modified_after',
-			'date_modified_before',
-			'sale_start_after',
-			'sale_start_before',
-			'sale_end_after',
-			'sale_end_before',
-			'image_date_after',
-			'image_date_before',
-		];
-		foreach ( $date_params as $param ) {
-			$val = $request->get_param( $param );
-			if ( ! empty( $val ) ) {
-				$filters[ $param ] = sanitize_text_field( $val );
-			}
-		}
-
-		$attribute_filter = $request->get_param( 'attribute_filter' );
-		if ( is_array( $attribute_filter ) && ! empty( $attribute_filter ) ) {
-			$sanitized = [];
-			foreach ( $attribute_filter as $slug => $ids_string ) {
-				// sanitize_text_field(), not sanitize_key(): WC registers non-Latin
-				// attribute names verbatim (e.g. `pa_цвет`), which sanitize_key()
-				// would collapse to `pa_`. This enforces the pa_* shape only;
-				// existence is gated in Product_Service via taxonomy_exists().
-				$sanitized_slug = sanitize_text_field( (string) $slug );
-				// Only allow pa_* taxonomy slugs.
-				if ( strncmp( $sanitized_slug, 'pa_', 3 ) !== 0 ) {
-					continue;
-				}
-				$ids = array_filter( array_map( 'absint', explode( ',', (string) $ids_string ) ) );
-				if ( ! empty( $ids ) ) {
-					$sanitized[ $sanitized_slug ] = $ids;
-				}
-			}
-			if ( ! empty( $sanitized ) ) {
-				$filters['attribute_filter'] = $sanitized;
-			}
-		}
-
-		/**
-		 * Allow extensions (Pro) to add filter slots from the request.
-		 *
-		 * @param array            $filters Sanitized filter array.
-		 * @param \WP_REST_Request $request Incoming request.
-		 */
-		return apply_filters( 'wcabe_g2_rest_request_filters', $filters, $request );
+		return Products_Controller::build_filters( $request );
 	}
 
 	/**

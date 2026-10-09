@@ -84,6 +84,10 @@ class Admin {
 			'dimensionUnit'     => get_option( 'woocommerce_dimension_unit', 'cm' ),
 			'isPro'             => defined( 'WCABE_G2_PRO' ) && WCABE_G2_PRO,
 			'cogsEnabled'       => Helpers\Product_Helper::is_cogs_enabled(),
+			// Description saves run wp_kses_post only for users without
+			// unfiltered_html (Product_Service::sanitize_description_html()); the
+			// description dialog skips its pre-Apply sanitise preview when true.
+			'canUnfilteredHtml' => current_user_can( 'unfiltered_html' ),
 			// Whether this site's woocommerce_stock_amount filter truncates a
 			// decimal stock quantity to a whole number (true on a default
 			// install). The client only shows the decimal-truncation warning
@@ -149,7 +153,7 @@ class Admin {
 	}
 
 	private function enqueue_prod_assets( array $config ): void {
-		$manifest_path = WCABE_G2_PLUGIN_DIR . 'assets/dist/.vite/manifest.json';
+		$manifest_path = WCABE_G2_PLUGIN_DIR . 'assets/dist/manifest.json';
 
 		if ( ! file_exists( $manifest_path ) ) {
 			return;
@@ -180,14 +184,20 @@ class Admin {
 			}
 		}
 
-		// Enqueue JS.
+		// Enqueue JS. No `ver` query string, deliberately: the lazily loaded
+		// description-editor chunk (#248) imports shared code from this entry by
+		// its bare file URL, and a module loaded as `main-X.js?ver=1.0` is a
+		// DIFFERENT module to the browser — the entry would evaluate a second
+		// time. The Vite content hash in the file name already busts caches.
+		// phpcs:disable WordPress.WP.EnqueuedResourceParameters.MissingVersion,WordPress.WP.EnqueuedResourceParameters.NoExplicitVersion -- content-hashed file name; see above.
 		wp_enqueue_script(
 			'wcabe-g2-admin',
 			$dist_url . $entry['file'],
-			[ 'wp-element', 'wp-i18n', 'wp-api-fetch' ],
-			WCABE_G2_VERSION,
+			[ 'wp-element', 'wp-i18n', 'wp-api-fetch', 'wp-autop' ],
+			null,
 			true
 		);
+		// phpcs:enable WordPress.WP.EnqueuedResourceParameters.MissingVersion,WordPress.WP.EnqueuedResourceParameters.NoExplicitVersion
 
 		wp_set_script_translations(
 			'wcabe-g2-admin',

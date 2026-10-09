@@ -7,6 +7,8 @@
 
 namespace WCABE_G2\Helpers;
 
+use WCABE_G2\Services\Attribute_Service;
+
 defined( 'ABSPATH' ) || exit;
 
 class Product_Helper {
@@ -263,6 +265,9 @@ class Product_Helper {
 			// re-encodes through sanitize_title(), so the round trip is stable.
 			'slug'                   => urldecode( $product->get_slug() ),
 			'sku'                    => $product->get_sku(),
+			// GTIN / UPC / EAN / ISBN (#250). 'edit' context: the stored value, the
+			// same read as the sort (lookup table), history capture and the save.
+			'global_unique_id'       => $product->get_global_unique_id( 'edit' ),
 			'type'                   => $product->get_type(),
 			'status'                 => $product->get_status(),
 			'regular_price'          => $product->get_regular_price(),
@@ -406,11 +411,14 @@ class Product_Helper {
 		$attrs = $variation->get_attributes();
 		ksort( $attrs );
 		$term_names = [];
-		foreach ( $attrs as $taxonomy => $slug ) {
+		foreach ( $attrs as $key => $slug ) {
 			if ( '' === $slug ) {
 				continue; // Skip "Any" attributes.
 			}
-			$term = get_term_by( 'slug', $slug, $taxonomy );
+			// Keys are WC's attribute-map keys, not taxonomy names — they differ for
+			// non-Latin attribute names (#245). Null = custom attribute: raw value.
+			$taxonomy = Attribute_Service::taxonomy_for_key( (string) $key );
+			$term     = null !== $taxonomy ? get_term_by( 'slug', $slug, $taxonomy ) : false;
 			if ( $term && ! is_wp_error( $term ) ) {
 				$term_names[] = $term->name;
 			} else {
@@ -693,7 +701,15 @@ class Product_Helper {
 			'name'                   => wp_specialchars_decode( $name ),
 			// urldecode(): see format_product() — readable form of a percent-encoded slug.
 			'slug'                   => urldecode( $variation->get_slug() ),
-			'sku'                    => $variation->get_sku(),
+			// 'edit' context: the variation's OWN SKU, empty when it has none. The view
+			// getter inherits the parent SKU whenever the own value is empty() — which
+			// also swallows the valid SKU "0" — so a cleared SKU looked unsaved and the
+			// cell disagreed with the SKU filter, which matches on the own _sku meta
+			// (#118, #178). Same derivation as the ref map in build_product_ref_map()
+			// above and Product_Service::variation_matches_filters().
+			'sku'                    => $variation->get_sku( 'edit' ),
+			// A variation's own GTIN — WooCommerce never inherits the parent's (#250).
+			'global_unique_id'       => $variation->get_global_unique_id( 'edit' ),
 			'type'                   => 'variation',
 			'status'                 => $variation->get_status(),
 			'regular_price'          => $variation->get_regular_price(),

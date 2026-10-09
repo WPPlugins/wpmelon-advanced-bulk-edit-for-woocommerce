@@ -139,7 +139,7 @@ class View_Service {
 			$views = $this->ensure_single_default( $views, $view_id );
 		}
 
-		update_user_meta( $user_id, 'wcabe_g2_views', $views );
+		$this->persist( $user_id, $views );
 
 		return $view;
 	}
@@ -202,7 +202,7 @@ class View_Service {
 		// every view on each write would be idempotent but wasteful, and the
 		// create_view sanitize on the touched view is sufficient since other
 		// views were already sanitized at their own create/update time.
-		update_user_meta( $user_id, 'wcabe_g2_views', $views );
+		$this->persist( $user_id, $views );
 
 		return $views[ $index ];
 	}
@@ -240,7 +240,7 @@ class View_Service {
 		// every view on each write would be idempotent but wasteful, and the
 		// create_view sanitize on the touched view is sufficient since other
 		// views were already sanitized at their own create/update time.
-		update_user_meta( $user_id, 'wcabe_g2_views', $views );
+		$this->persist( $user_id, $views );
 
 		return true;
 	}
@@ -373,6 +373,16 @@ class View_Service {
 			$search_sku_mode = '';
 		}
 
+		// Category mode (#147). Same canonical form as the client's
+		// effectiveCategoryOperator(): an exclude mode without categories means nothing,
+		// and would make a freshly loaded view (or a replayed filter draft, which never
+		// passes through the store's apply()) report a phantom "Modified".
+		$category          = array_map( 'absint', (array) ( $filters['category'] ?? [] ) );
+		$category_operator = $filters['category_operator'] ?? 'in';
+		if ( ! in_array( $category_operator, Product_Service::CATEGORY_OPERATORS, true ) || empty( $category ) ) {
+			$category_operator = 'in';
+		}
+
 		// Product URL filter. Canonicalized here as well as in the client store,
 		// because a view can also be created/imported straight through the REST
 		// API: a stale value hidden behind an empty-check operator would persist
@@ -395,7 +405,8 @@ class View_Service {
 			'search_name_mode'        => $search_name_mode,
 			'search_sku'              => $search_sku,
 			'search_sku_mode'         => $search_sku_mode,
-			'category'                => array_map( 'absint', (array) ( $filters['category'] ?? [] ) ),
+			'category'                => $category,
+			'category_operator'       => $category_operator,
 			'tag'                     => array_map( 'absint', (array) ( $filters['tag'] ?? [] ) ),
 			'type'                    => array_map( 'sanitize_text_field', (array) ( $filters['type'] ?? [] ) ),
 			'status'                  => array_map( 'sanitize_text_field', (array) ( $filters['status'] ?? [] ) ),
@@ -516,6 +527,22 @@ class View_Service {
 		}
 
 		return $sanitized;
+	}
+
+	/**
+	 * The single writer for the per-user views collection.
+	 *
+	 * `update_metadata()` (which `update_user_meta()` wraps) runs `wp_unslash()`
+	 * on the value before storing it, while REST JSON params arrive unslashed.
+	 * Without the compensating `wp_slash()` any backslash in a saved filter value
+	 * (e.g. a name search for `C:\temp`) would be dropped on write — and because
+	 * every write rewrites the WHOLE collection, creating, renaming or deleting
+	 * one view would strip backslashes from every other view too (#240).
+	 *
+	 * @param array<int, array<string, mixed>> $views
+	 */
+	private function persist( int $user_id, array $views ): void {
+		update_user_meta( $user_id, 'wcabe_g2_views', wp_slash( $views ) );
 	}
 
 	/**

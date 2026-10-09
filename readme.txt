@@ -4,7 +4,7 @@ Tags: bulk edit, product editor, product bulk edit, woocommerce products, invent
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 8.0
-Stable tag: 1.3.0
+Stable tag: 1.4.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -30,11 +30,11 @@ No rebuilding of your catalog on a third-party server. No syncing. Less waiting.
 * **Variations inline** — expand any variable product and edit its variations as child rows, with the parent–child grouping preserved when you sort
 * **Fill handle** — drag a cell down (or up) to copy its value to neighboring cells, Excel-style
 * **Bulk operations** — apply percentage price adjustments, find-and-replace, text append and prepend, and bulk category and tag assignment across many products at once
-* **Wide field coverage** — prices, stock, SKUs, slugs, statuses, categories, tags, shipping class, menu order, upsells and cross-sells, product URL and button text for external products, and more
+* **Wide field coverage** — prices, stock, SKUs, GTIN / UPC / EAN / ISBN, slugs, statuses, descriptions (with a visual editor), categories, tags, shipping class, menu order, upsells and cross-sells, product URL and button text for external products, and more
 * **Saved views** — save filter sets and column layouts as named views for one-click recall, and share them between sites with view import/export
-* **Filters** — filter by category, tags, product type, stock status, name and SKU (with exact/contains match modes and CSV SKU lists), description, dates created, modified, on sale, or image uploaded, and more
+* **Filters** — filter by category (include or exclude), tags, product type, stock status, name and SKU (with exact/contains match modes and CSV SKU lists), description, dates created, modified, on sale, or image uploaded, and more
 * **Column management** — show, hide, reorder, resize, and pin columns; each user's layout is saved separately
-* **Whole-catalog sorting** — sort any column and the entire catalog is ordered across pages, not just the products on the current page; numbers sort as numbers and empty values stay at the end
+* **Whole-catalog sorting** — sort any column and the entire catalog is ordered across pages, not just the products on the current page; numbers sort as numbers, empty values stay at the end, and variable products rank by their variations
 * **Keyboard shortcuts** — navigate and edit without touching the mouse; arrow keys move between cells even while you are typing
 * **Product operations** — duplicate and change status right from the grid
 * **Image and gallery management** — set featured images and manage product galleries directly from the grid
@@ -53,7 +53,7 @@ Variable products and their variations are treated as related rows in the grid, 
 
 = Pro version =
 
-If you need more — paste from Excel/Google Sheets, Operation History with restore, regex find-and-replace, price rounding, custom and ACF meta field editing, custom taxonomies, bulk variation creation, variation attribute editing, WPML support, fine-grained selection tools for the current grid page, and more — there is a paid Pro version available at [wpmelon.com](https://wpmelon.com/bulk-edit/).
+If you need more — paste from Excel/Google Sheets, an Edit mode that applies one cell edit to every selected product, saved Bulk Edit presets, Operation History with restore, regex find-and-replace, price rounding, custom and ACF meta field editing, custom taxonomies, bulk variation creation, variation attribute editing, WPML support, fine-grained selection tools for the current grid page, and more — there is a paid Pro version available at [wpmelon.com](https://wpmelon.com/bulk-edit/).
 
 The free version is genuinely useful on its own. Pro is for stores that need more advanced bulk-editing workflows or fields the free version doesn’t touch.
 
@@ -133,6 +133,26 @@ Nothing. No data is lost, no cleanup is needed. The plugin only reads and writes
 6. Bulk edit — decrease prices by a percentage across a multi-product selection, previewed in the grid before saving.
 
 == Changelog ==
+
+= 1.4.0 =
+* Added a visual editor for Description and Short Description, with Visual and HTML tabs. Format text, lists, headings, links and alignment without touching HTML; tables, embedded videos and other advanced HTML are kept exactly as they are.
+* Added a GTIN column for WooCommerce's GTIN, UPC, EAN, or ISBN field on products and variations: edit it inline or in Bulk Edit, sort by it, and export it. Values WooCommerce would reject, such as a GTIN another product already uses, are flagged on the cell.
+* The Category filter can now exclude categories with "Is none of". CSV export and saved views keep the choice.
+* Sorting now takes variations into account: a variable product ranks by the lowest or highest value across its variations, and the variations under each product follow the same order, including in CSV exports.
+* Duplicated products now behave like WooCommerce's own Duplicate: copies get a unique SKU based on the original (ABC-1, ABC-2), start with no reviews, skip fields other plugins mark as "don't copy", and no longer copy the GTIN. Duplicating a variable product many times is much faster.
+* Pages with "Include variations" on load faster, especially with the Stock filter, and the "Across all pages" count loads separately.
+* Fixed the grid showing values from before a save on sites where LiteSpeed Cache or another page cache stored the plugin's responses.
+* Fixed ascending sorts failing with "The response is not a valid JSON response" on sites where another plugin redirects requests containing an `order` parameter, and price sorts taking minutes right after a large import.
+* Fixed embedded videos, iframes and other HTML being removed from descriptions when an administrator saved them, and description cells showing codes such as `&nbsp;`.
+* Fixed category pickers checking every subcategory when you check a parent. Alt+click (Option+click on a Mac) now checks a category together with its subcategories.
+* Fixed attributes with non-Latin names (for example "Цвет") showing no value in the grid, in variation names and in CSV exports.
+* Fixed the Stock and Stock quantity filters with "Include variations" hiding matching variations or showing products that don't match.
+* Fixed filtered CSV exports ignoring the ID and Description filters, and exported attribute headers not matching the grid.
+* Fixed the grid's filters leaking into product queries run by other plugins while the grid loads.
+* Pressing Esc to close a popover or dialog no longer deselects your rows, and reopening a category, tag or attribute cell without changes no longer discards its unsaved edit.
+* Bulk Edit no longer marks products as edited when an operation leaves their value unchanged, and Cost of Goods edits now warn instead of silently doing nothing when WooCommerce's Cost of Goods feature is off.
+* Fixed variations without their own SKU showing the parent's SKU, new categories being merged into a same-named category under a different parent, and saved views losing backslashes in filter values.
+* Users without permission to manage products no longer see the plugin's sortable column names in REST API error messages.
 
 = 1.3.0 =
 * Sorting any column now orders your entire catalog across every page, instead of only re-ordering the products on the current page. Price, stock and dimension columns sort numerically (1001 no longer appears before 11), Regular price ranks products by the price customers actually pay, and products with no value in the sorted column stay at the end whichever direction you sort.
@@ -215,6 +235,9 @@ Nothing. No data is lost, no cleanup is needed. The plugin only reads and writes
 * Initial release.
 
 == Upgrade Notice ==
+
+= 1.4.0 =
+Visual description editor, GTIN column, Category "Is none of" filter, variation-aware sorting, WooCommerce-style duplicates, page-cache fixes, and many fixes.
 
 = 1.3.0 =
 Whole-catalog sorting on every column, product Slug editing, CSV delimiter choice and grid-order export, arrow-key navigation while editing, YITH bundle support, and many fixes.

@@ -34,6 +34,9 @@ class Attribute_Handler {
 		add_filter( 'wcabe_g2_format_variation', [ $this, 'append_attribute_fields_variation' ], 10, 2 );
 		add_filter( 'wcabe_g2_filter_options', [ $this, 'inject_attribute_terms' ] );
 		add_action( 'wcabe_g2_before_format_products', [ $this, 'prime_attribute_cache' ] );
+		// Attribute_Service memoizes lookups built from the taxonomy registry.
+		add_action( 'registered_taxonomy', [ Attribute_Service::class, 'forget_taxonomy_key' ] );
+		add_action( 'unregistered_taxonomy', [ Attribute_Service::class, 'forget_taxonomy_key' ] );
 	}
 
 	/**
@@ -140,7 +143,10 @@ class Attribute_Handler {
 			$taxonomy = $attr['taxonomy'];
 			$data_key = 'attr_' . $taxonomy;
 
-			if ( ! isset( $attributes[ $taxonomy ] ) || ! ( $attributes[ $taxonomy ] instanceof \WC_Product_Attribute ) ) {
+			// WC keys the map by sanitize_title( name ), not the raw taxonomy (#206).
+			$map_key = Attribute_Service::attribute_key( $taxonomy );
+
+			if ( ! isset( $attributes[ $map_key ] ) || ! ( $attributes[ $map_key ] instanceof \WC_Product_Attribute ) ) {
 				$data[ $data_key ] = [
 					'terms'     => [],
 					'visible'   => false,
@@ -149,7 +155,7 @@ class Attribute_Handler {
 				continue;
 			}
 
-			$wc_attr   = $attributes[ $taxonomy ];
+			$wc_attr   = $attributes[ $map_key ];
 			$term_ids  = $wc_attr->get_options();
 			$terms     = [];
 			$by_id     = self::$term_maps[ $taxonomy ]['by_id'] ?? [];
@@ -191,7 +197,10 @@ class Attribute_Handler {
 	 * since they won't match any schema entry.
 	 *
 	 * For variations, reads $variation->get_attributes() which returns
-	 * [ 'pa_color' => 'red' ] (term slugs, not IDs). An empty slug
+	 * term slugs (not IDs) keyed by WooCommerce's attribute-map key —
+	 * sanitize_title( taxonomy ), e.g. [ 'pa_color' => 'red' ] for ASCII
+	 * but [ 'pa_%d1%86%d0%b2%d0%b5%d1%82' => 'krasnyj' ] for `pa_цвет` —
+	 * see Attribute_Service::attribute_key() (#206). An empty slug
 	 * means "Any" — the variation applies to all terms of that attribute.
 	 *
 	 * @param array                   $data      Variation data being built.
@@ -211,7 +220,7 @@ class Attribute_Handler {
 		foreach ( $schema as $attr ) {
 			$taxonomy = $attr['taxonomy'];
 			$data_key = 'attr_' . $taxonomy;
-			$slug     = $var_attrs[ $taxonomy ] ?? '';
+			$slug     = $var_attrs[ Attribute_Service::attribute_key( $taxonomy ) ] ?? '';
 
 			if ( '' === $slug ) {
 				// "Any" — variation doesn't specify this attribute.
