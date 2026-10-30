@@ -50,6 +50,7 @@ class User_Settings_Controller extends \WP_REST_Controller {
 			'autoLoadProducts'    => [ 'type' => 'boolean', 'default' => true ],
 			'showAdminBarShortcut' => [ 'type' => 'boolean', 'default' => true ],
 			'refreshAfterSave'    => [ 'type' => 'boolean', 'default' => true ],
+			'keepSelectionAfterSave' => [ 'type' => 'boolean', 'default' => true ],
 			// Working-layout draft (views working-state redesign). filterDraft is the
 			// filter half (view `filters` shape); activeViewId is the baseline pointer
 			// and the load-precedence "has-draft" marker (nullable — never (string)-cast).

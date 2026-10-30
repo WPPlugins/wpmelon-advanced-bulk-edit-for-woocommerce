@@ -4,7 +4,7 @@ Tags: bulk edit, product editor, product bulk edit, woocommerce products, invent
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 8.0
-Stable tag: 1.4.0
+Stable tag: 1.5.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -15,6 +15,8 @@ Bulk edit WooCommerce products in a fast Excel-like grid. Edit prices, stock, SK
 WooCommerce’s built-in product editor was not designed for bulk editing hundreds or thousands of WooCommerce products. Every price change, every stock update, every tiny fix means opening a product, scrolling, clicking, saving, and waiting for the page to reload.
 
 **WPMelon Advanced Bulk Edit** replaces that workflow with a single spreadsheet-style grid. You filter to the products you care about, edit cells inline like in Excel or Google Sheets, and save everything at once.
+
+https://www.youtube.com/watch?v=2htw38btGnw
 
 It is built for people who manage their own catalog — shop owners, agencies, and freelancers who are tired of clicking through hundreds of product pages to update a price or fix a typo.
 
@@ -29,10 +31,10 @@ No rebuilding of your catalog on a third-party server. No syncing. Less waiting.
 * **Spreadsheet grid** with inline editing — click a cell, type, move on
 * **Variations inline** — expand any variable product and edit its variations as child rows, with the parent–child grouping preserved when you sort
 * **Fill handle** — drag a cell down (or up) to copy its value to neighboring cells, Excel-style
-* **Bulk operations** — apply percentage price adjustments, find-and-replace, text append and prepend, and bulk category and tag assignment across many products at once
-* **Wide field coverage** — prices, stock, SKUs, GTIN / UPC / EAN / ISBN, slugs, statuses, descriptions (with a visual editor), categories, tags, shipping class, menu order, upsells and cross-sells, product URL and button text for external products, and more
+* **Bulk operations** — apply percentage price adjustments, find-and-replace, text append and prepend, and bulk category and tag assignment to the selected rows or to every product matching your filters, with a preview of what will change before anything is saved
+* **Wide field coverage** — prices, stock, SKUs, GTIN / UPC / EAN / ISBN, slugs, statuses, descriptions (with a visual editor), purchase notes, categories, tags, shipping class, menu order, upsells and cross-sells, product URL and button text for external products, and more
 * **Saved views** — save filter sets and column layouts as named views for one-click recall, and share them between sites with view import/export
-* **Filters** — filter by category (include or exclude), tags, product type, stock status, name and SKU (with exact/contains match modes and CSV SKU lists), description, dates created, modified, on sale, or image uploaded, and more
+* **Filters** — filter by category (include or exclude), tags, product type, stock status, name, SKU and GTIN (with exact/contains match modes and CSV SKU lists), description, dates created, modified, on sale, or image uploaded, and more
 * **Column management** — show, hide, reorder, resize, and pin columns; each user's layout is saved separately
 * **Whole-catalog sorting** — sort any column and the entire catalog is ordered across pages, not just the products on the current page; numbers sort as numbers, empty values stay at the end, and variable products rank by their variations
 * **Keyboard shortcuts** — navigate and edit without touching the mouse; arrow keys move between cells even while you are typing
@@ -53,7 +55,7 @@ Variable products and their variations are treated as related rows in the grid, 
 
 = Pro version =
 
-If you need more — paste from Excel/Google Sheets, an Edit mode that applies one cell edit to every selected product, saved Bulk Edit presets, Operation History with restore, regex find-and-replace, price rounding, custom and ACF meta field editing, custom taxonomies, bulk variation creation, variation attribute editing, WPML support, fine-grained selection tools for the current grid page, and more — there is a paid Pro version available at [wpmelon.com](https://wpmelon.com/bulk-edit/).
+If you need more — paste from Excel/Google Sheets, Edit all selected (one cell edit applied to every selected product), saved Bulk Edit presets, Operation History with restore (bulk edits on all matching products included, with before / after previews), regex find-and-replace, price rounding, custom and ACF meta field editing, custom taxonomies, bulk variation creation, variation attribute editing, WPML support, fine-grained selection tools for the current grid page, and more — there is a paid Pro version available at [wpmelon.com](https://wpmelon.com/bulk-edit/).
 
 The free version is genuinely useful on its own. Pro is for stores that need more advanced bulk-editing workflows or fields the free version doesn’t touch.
 
@@ -133,6 +135,25 @@ Nothing. No data is lost, no cleanup is needed. The plugin only reads and writes
 6. Bulk edit — decrease prices by a percentage across a multi-product selection, previewed in the grid before saving.
 
 == Changelog ==
+
+= 1.5.0 =
+* Bulk Edit can now edit every product that matches your filters, across all pages: Preview changes shows what will change and what is skipped and why before anything is saved. The save runs in the background, skips products that changed after the preview, and can be resumed for 7 days if it stops.
+* Added a GTIN, UPC, EAN, or ISBN filter with the same match modes as the SKU filter, covering products and their variations.
+* Added a Purchase Note column: edit it in the HTML / Visual editor, bulk edit it with Set, Prepend, Append, Find & Replace or Clear, and export it to CSV with its links intact.
+* The visual description editor has an Add image button that inserts an image from the media library at the cursor.
+* Bulk Edit has a "Change settings only" operation for attributes, to set "Visible on product page" and "Used for variations" without changing their terms.
+* New settings: keep products selected after saving (on by default), and choose whether duplicated products get a SKU based on the original or none.
+* Added a Help menu to the toolbar with step-by-step tutorials, docs & support and the keyboard shortcuts list.
+* The Save button now stays in one place in the toolbar, the toolbar wraps on narrow windows and swipes sideways on phones, and every control around the grid has the same compact height.
+* Stock Status can no longer be edited where WooCommerce sets it automatically (Manage stock on, variable products, variations using their parent's stock, external products). The cell explains why, instead of saving a change WooCommerce quietly undoes.
+* Fixed the product grid not loading on sites that use Plain permalinks.
+* Fixed scheduled sales ending a day early: Sale Date To now keeps the sale running until the end of that day, as in WooCommerce's product editor.
+* Prices are now read and saved in the store's base currency when a currency switcher (such as FOX) or a pricing plugin changes the prices visitors see.
+* Bulk Edit "Set to" on Slug now works on one product at a time instead of numbering every product after the first.
+* The SKU, GTIN and description filters with "Include Variations" load faster on large catalogs.
+* Fixed the gallery editor opening empty for products whose stored gallery has gaps or repeated images, attribute pickers saying "Search tags...", and Bulk Edit error messages widening the panel.
+* Term pickers now put the cursor in their search field when they open, the Edit mode button is now called Edit all selected, and a short line under the grid invites you to rate the plugin on WordPress.org.
+* The Upgrade to Pro dialog shows the Black Friday 2026 offer, with a notice on the Bulk Edit screen you can dismiss while the deal runs (November 10–30).
 
 = 1.4.0 =
 * Added a visual editor for Description and Short Description, with Visual and HTML tabs. Format text, lists, headings, links and alignment without touching HTML; tables, embedded videos and other advanced HTML are kept exactly as they are.
@@ -235,6 +256,9 @@ Nothing. No data is lost, no cleanup is needed. The plugin only reads and writes
 * Initial release.
 
 == Upgrade Notice ==
+
+= 1.5.0 =
+Bulk Edit on every product matching your filters with a preview, GTIN filter, Purchase Note column, Help menu, Stock Status lock where WooCommerce sets it, Plain permalinks fix, and many fixes.
 
 = 1.4.0 =
 Visual description editor, GTIN column, Category "Is none of" filter, variation-aware sorting, WooCommerce-style duplicates, page-cache fixes, and many fixes.

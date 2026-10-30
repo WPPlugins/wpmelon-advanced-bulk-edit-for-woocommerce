@@ -373,6 +373,15 @@ class View_Service {
 			$search_sku_mode = '';
 		}
 
+		// GTIN match mode (#270). No auto state: an unknown mode, or any mode
+		// behind an empty term, canonicalizes to the default 'contains' — same
+		// phantom-"Modified" rationale as SKU above.
+		$search_gtin      = sanitize_text_field( $filters['search_gtin'] ?? '' );
+		$search_gtin_mode = $filters['search_gtin_mode'] ?? 'contains';
+		if ( '' === $search_gtin || ! in_array( $search_gtin_mode, Product_Service::GTIN_SEARCH_MODES, true ) ) {
+			$search_gtin_mode = 'contains';
+		}
+
 		// Category mode (#147). Same canonical form as the client's
 		// effectiveCategoryOperator(): an exclude mode without categories means nothing,
 		// and would make a freshly loaded view (or a replayed filter draft, which never
@@ -405,6 +414,8 @@ class View_Service {
 			'search_name_mode'        => $search_name_mode,
 			'search_sku'              => $search_sku,
 			'search_sku_mode'         => $search_sku_mode,
+			'search_gtin'             => $search_gtin,
+			'search_gtin_mode'        => $search_gtin_mode,
 			'category'                => $category,
 			'category_operator'       => $category_operator,
 			'tag'                     => array_map( 'absint', (array) ( $filters['tag'] ?? [] ) ),

@@ -46,6 +46,15 @@ class Main {
 
 		// WordPress save-hook compatibility — Free feature, controlled by plugin setting.
 		new Handlers\WP_Save_Hooks_Handler();
+
+		// Bulk-job tables (#296): installed and upgraded on admin_init, and lazily
+		// before the first job.
+		add_action( 'admin_init', [ Services\Bulk_Job_Schema::class, 'maybe_install' ] );
+		// The WP-Cron tick that carries an apply on without the tab (#297).
+		new Handlers\Bulk_Job_Tick_Handler();
+
+		// Black Friday 2026 notice on the Bulk Edit screen (#341) — Free only, sale phase only.
+		new Handlers\Upgrade_Offer_Notice_Handler();
 	}
 
 	public function register_rest_routes(): void {
@@ -58,6 +67,8 @@ class Main {
 			new REST\Operations_Controller(),
 			new REST\Settings_Controller(),
 			new REST\User_Settings_Controller(),
+			new REST\Bulk_Jobs_Controller(),
+			new REST\Notices_Controller(),
 		];
 
 		$controllers = apply_filters( 'wcabe_g2_rest_controllers', $controllers );

@@ -3,7 +3,7 @@
  * Plugin Name: WPMelon Advanced Bulk Edit for WooCommerce
  * Plugin URI: https://wpmelon.com/bulk-edit/
  * Description: Excel-like bulk editing interface for WooCommerce products
- * Version: 1.4.0
+ * Version: 1.5.0
  * Author: WPMelon
  * Author URI: https://wpmelon.com/
  * Text Domain: wpmelon-advanced-bulk-edit-for-woocommerce
@@ -13,7 +13,7 @@
  * Requires PHP: 8.0
  * Requires Plugins: woocommerce
  * WC requires at least: 10.0
- * WC tested up to: 11.2.0
+ * WC tested up to: 11.2.1
  * License: GPLv2 or later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
  *
@@ -125,7 +125,7 @@ if ( defined( 'WCABE_G2_LOADED' ) ) {
 }
 define( 'WCABE_G2_LOADED', true );
 
-define( 'WCABE_G2_VERSION', '1.4.0' );
+define( 'WCABE_G2_VERSION', '1.5.0' );
 define( 'WCABE_G2_PLUGIN_FILE', __FILE__ );
 define( 'WCABE_G2_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'WCABE_G2_PLUGIN_URL', plugin_dir_url( __FILE__ ) );

@@ -74,6 +74,12 @@ class Admin {
 	private function enqueue_assets(): void {
 		wp_enqueue_media();
 
+		// Read once: the config publishes them and the bulk-job field registry
+		// is built from them.
+		$attribute_schema = Services\Attribute_Service::get_attribute_schema();
+		$shipping_classes = Helpers\Product_Helper::get_shipping_class_terms();
+		$cogs_enabled     = Helpers\Product_Helper::is_cogs_enabled();
+
 		$config = [
 			'apiUrl'            => rest_url( 'wcabe/g2/' ),
 			'nonce'             => wp_create_nonce( 'wp_rest' ),
@@ -83,10 +89,12 @@ class Admin {
 			'weightUnit'        => get_option( 'woocommerce_weight_unit', 'kg' ),
 			'dimensionUnit'     => get_option( 'woocommerce_dimension_unit', 'cm' ),
 			'isPro'             => defined( 'WCABE_G2_PRO' ) && WCABE_G2_PRO,
-			'cogsEnabled'       => Helpers\Product_Helper::is_cogs_enabled(),
+			'cogsEnabled'       => $cogs_enabled,
 			// Description saves run wp_kses_post only for users without
 			// unfiltered_html (Product_Service::sanitize_description_html()); the
-			// description dialog skips its pre-Apply sanitise preview when true.
+			// description dialog skips its pre-Apply sanitise preview when true —
+			// except for the purchase note, which is filtered for everyone (#336,
+			// ALWAYS_FILTERED_HTML_FIELDS).
 			'canUnfilteredHtml' => current_user_can( 'unfiltered_html' ),
 			// Whether this site's woocommerce_stock_amount filter truncates a
 			// decimal stock quantity to a whole number (true on a default
@@ -121,23 +129,50 @@ class Admin {
 			// at store hydration, BEFORE Pro's bundle has registered it — otherwise
 			// the first fetch goes out in default order and is refetched (#223).
 			'serverSortableColumns' => Services\Product_Service::get_sortable_columns(),
-			'attributesSchema'  => Services\Attribute_Service::get_attribute_schema(),
+			'attributesSchema'  => $attribute_schema,
 			// Shipping classes as [ slug, name ]. Localized rather than fetched
 			// because the grid cell editor, the bulk-edit field and the paste
 			// resolver all need the vocabulary synchronously, before any request
 			// resolves. The filter panel's copy arrives via GET /filters.
-			'shippingClasses'   => Helpers\Product_Helper::get_shipping_class_terms(),
+			'shippingClasses'   => $shipping_classes,
 			'pluginSettings'    => REST\Settings_Controller::get_all(),
 			'userSettings'      => REST\User_Settings_Controller::get_all(),
 			// Sync cursor (transport, not a setting) so the client seeds its _rev counter
 			// above the last persisted value — see get_stored_rev()/store/ui.ts (review #4).
 			'userSettingsRev'   => REST\User_Settings_Controller::get_stored_rev(),
+			// The (field, operation) pairs a bulk job accepts: the Bulk Edit panel
+			// offers "All matching products" only when every row is one (#298).
+			// An object even when empty, so the client always reads a map.
+			'bulkJobOperations' => (object) ( new Services\Bulk_Field_Registry( $attribute_schema, $shipping_classes, $cogs_enabled ) )->supported_operations(),
+			'bulkJobs'          => self::bulk_jobs_config(),
+			// Prices and the Black Friday phase for the upgrade dialog (#341).
+			'upgradeOffer'      => Helpers\Upgrade_Offer::js_config( Helpers\Upgrade_Offer::current_phase() ),
 		];
 
 		$config = apply_filters( 'wcabe_g2_js_config', $config );
 
 
 		$this->enqueue_prod_assets( $config );
+	}
+
+	/**
+	 * What the Bulk Edit panel needs about bulk jobs on load (#298): the
+	 * operation keys a job reads, who is looking (a job's owner drives it), when
+	 * another manager may cancel an idle job, the site's active apply and this
+	 * user's completion notice.
+	 *
+	 * @return array<string, mixed>
+	 */
+	private static function bulk_jobs_config(): array {
+		$user_id = get_current_user_id();
+		return array_merge(
+			[
+				'operationKeys'   => Services\Bulk_Engine::operation_keys(),
+				'userId'          => $user_id,
+				'idleCancelAfter' => Services\Bulk_Job_Service::idle_cancel_after(),
+			],
+			( new Services\Bulk_Job_Service() )->current( $user_id )
+		);
 	}
 
 

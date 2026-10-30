@@ -84,6 +84,9 @@ class Export_Controller extends \WP_REST_Controller {
 						'enum'              => array_merge( [ '' ], Product_Service::SKU_SEARCH_MODES ),
 						'sanitize_callback' => 'sanitize_text_field',
 					],
+					// Shared with the products route (#270).
+					'search_gtin'        => Products_Controller::search_gtin_arg(),
+					'search_gtin_mode'   => Products_Controller::search_gtin_mode_arg(),
 					'search_description' => [
 						'description'       => __( 'Search by product description.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'type'              => 'string',

@@ -87,9 +87,17 @@ class Products_Controller extends \WP_REST_Controller {
 				'args'                => [
 					// No sanitize_callback: the raw submitted HTML is the input under test.
 					'value' => [
-						'description'       => __( 'Description HTML to sanitise.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'description'       => __( 'HTML to sanitise.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'required'          => true,
 						'type'              => 'string',
+						'validate_callback' => 'rest_validate_request_arg',
+					],
+					// Optional: which field's save to preview (#336). Omitted, the
+					// description rule applies, as before the field existed.
+					'field' => [
+						'description'       => __( 'Field whose save to preview, e.g. purchase_note. Defaults to the description rule.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+						'type'              => 'string',
+						'sanitize_callback' => 'sanitize_key',
 						'validate_callback' => 'rest_validate_request_arg',
 					],
 				],
@@ -237,13 +245,17 @@ class Products_Controller extends \WP_REST_Controller {
 	}
 
 	/**
-	 * Preview what saving this description HTML would store (#248).
+	 * Preview what saving this HTML would store (#248), under the sanitiser of
+	 * the named field's save (#336: the purchase note is filtered for everyone).
 	 *
 	 * @param \WP_REST_Request $request
 	 * @return \WP_REST_Response `{ sanitized, losses: [{ type, tag, attribute, detail, message }] }`.
 	 */
 	public function sanitize_html( $request ): \WP_REST_Response {
-		$result = Product_Service::sanitize_description_html( (string) $request->get_param( 'value' ) );
+		$result = Product_Service::sanitize_html_for_field(
+			(string) $request->get_param( 'field' ),
+			(string) $request->get_param( 'value' )
+		);
 
 		$losses = [];
 		foreach ( $result['losses'] as $loss ) {
@@ -326,12 +338,13 @@ class Products_Controller extends \WP_REST_Controller {
 	 * The service refuses to return a result set whose filters/sort it could not
 	 * enforce (its query marker was stripped by another plugin). Surface that as an
 	 * explicit error instead of a PHP fatal, so the grid shows a message rather
-	 * than an unfiltered catalogue or a blank 500.
+	 * than an unfiltered catalogue or a blank 500. Shared with the bulk-job
+	 * create route, whose parent enumeration runs the same query.
 	 *
 	 * @param \RuntimeException $e
 	 * @return \WP_Error
 	 */
-	private static function query_scope_lost_error( \RuntimeException $e ): \WP_Error {
+	public static function query_scope_lost_error( \RuntimeException $e ): \WP_Error {
 		return new \WP_Error(
 			'wcabe_g2_query_scope_lost',
 			__( 'The product query could not be filtered because another plugin altered it. Check for plugins that rewrite WooCommerce product queries.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
@@ -372,6 +385,16 @@ class Products_Controller extends \WP_REST_Controller {
 		$search_sku_mode = $request->get_param( 'search_sku_mode' );
 		if ( in_array( $search_sku_mode, Product_Service::SKU_SEARCH_MODES, true ) ) {
 			$filters['search_sku_mode'] = $search_sku_mode;
+		}
+		// GTIN (#270). Strict '' test: "0" is a GTIN WooCommerce saves. The mode
+		// travels only with a term; a missing or unknown one reads as 'contains'.
+		$search_gtin = sanitize_text_field( (string) $request->get_param( 'search_gtin' ) );
+		if ( '' !== $search_gtin ) {
+			$filters['search_gtin'] = $search_gtin;
+			$search_gtin_mode       = $request->get_param( 'search_gtin_mode' );
+			if ( in_array( $search_gtin_mode, Product_Service::GTIN_SEARCH_MODES, true ) ) {
+				$filters['search_gtin_mode'] = $search_gtin_mode;
+			}
 		}
 		$search_description = $request->get_param( 'search_description' );
 		if ( ! empty( $search_description ) ) {
@@ -752,6 +775,40 @@ class Products_Controller extends \WP_REST_Controller {
 	}
 
 	/**
+	 * Arg definition of `search_gtin` (#270), shared by the products and export
+	 * routes so the two cannot drift.
+	 *
+	 * @return array
+	 */
+	public static function search_gtin_arg(): array {
+		return [
+			/* translators: %d: maximum number of comma-separated GTIN values. */
+			'description'       => sprintf( __( 'Search by GTIN, UPC, EAN, or ISBN. Comma-separate multiple values to match any of them under the selected mode (capped at %d values); spaces are ignored.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), Product_Service::SKU_SEARCH_MAX_TOKENS ),
+			'type'              => 'string',
+			'sanitize_callback' => 'sanitize_text_field',
+		];
+	}
+
+	/**
+	 * Arg definition of `search_gtin_mode` (#270), shared by the products and
+	 * export routes. NO `default`: build_filters() reads it only next to a
+	 * present `search_gtin`, and the service reads a missing or unknown mode as
+	 * 'contains'. Like `search_sku_mode` on the same routes, the enum is not
+	 * enforced (an arg with its own sanitize_callback gets no schema validation
+	 * from core), so an unknown mode falls back instead of failing the request.
+	 *
+	 * @return array
+	 */
+	public static function search_gtin_mode_arg(): array {
+		return [
+			'description'       => __( 'GTIN match mode: contains (the default), is_exactly, not_contains, starts_with, or ends_with. Comma-separated values match any of them (none of them for not_contains).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			'type'              => 'string',
+			'enum'              => Product_Service::GTIN_SEARCH_MODES,
+			'sanitize_callback' => 'sanitize_text_field',
+		];
+	}
+
+	/**
 	 * Arg definition of a numeric range bound (price, COGS, stock quantity),
 	 * shared by the products and export routes (#279). The export once declared
 	 * these without a validator, so a non-numeric bound the grid rejects reached
@@ -922,6 +979,9 @@ class Products_Controller extends \WP_REST_Controller {
 				'enum'              => array_merge( [ '' ], Product_Service::SKU_SEARCH_MODES ),
 				'sanitize_callback' => 'sanitize_text_field',
 			],
+			// Shared with the export route (#270).
+			'search_gtin' => self::search_gtin_arg(),
+			'search_gtin_mode' => self::search_gtin_mode_arg(),
 			'search_description' => [
 				'description'       => __( 'Search by product description.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'              => 'string',

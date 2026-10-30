@@ -8,6 +8,7 @@
 namespace WCABE_G2\Services;
 
 use WCABE_G2\Helpers\Product_Helper;
+use WCABE_G2\REST\Settings_Controller;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -118,7 +119,8 @@ class Operations_Service {
 	 * - Copies are named "(Copy)", "(Copy 2)", … instead of always "(Copy)".
 	 * - SKUs are assigned by assign_duplicate_sku(), which is stricter than core's: it respects the
 	 *   lookup column's width and WC's create-time lock predicate, and reports copies it had to
-	 *   leave without a SKU.
+	 *   leave without a SKU. Under the `duplicate_sku` setting's 'blank' mode (#310) copies and
+	 *   their variations get no SKU at all, as before 1.4.0 — see derives_duplicate_skus().
 	 * - A variation that fails is counted and reported, where core would throw out of the copy.
 	 * - A source whose attributes cannot be copied safely is refused.
 	 *
@@ -147,6 +149,8 @@ class Operations_Service {
 		$unfinished = 0;
 		// SKU lock names that timed out in THIS call — see acquire_sku_lock().
 		$lock_timeouts = [];
+		// Read once, so one call never splits its copies across both modes.
+		$derive_sku = self::derives_duplicate_skus();
 
 		if ( empty( $product_ids ) ) {
 			return [
@@ -187,8 +191,10 @@ class Operations_Service {
 				continue;
 			}
 
-			// 'edit': the copy must derive from the stored SKU, not a filtered view of it.
-			$source_sku = $source->get_sku( 'edit' );
+			// 'edit': the copy must derive from the stored SKU, not a filtered view of it. Empty
+			// when the site leaves duplicate SKUs empty: assign_duplicate_sku() then blanks the
+			// copy with no lock, scan or warning — the blank is the user's choice, not a failure.
+			$source_sku = $derive_sku ? $source->get_sku( 'edit' ) : '';
 
 			for ( $i = 1; $i <= $count; $i++ ) {
 				$suffix    = ( 1 === $i ) ? ' (Copy)' : sprintf( ' (Copy %d)', $i );
@@ -274,7 +280,7 @@ class Operations_Service {
 					// out through core's own filter, which core's Duplicate honours too.
 					// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WooCommerce core's own duplicate filter. Not a hook we own.
 					if ( $source->is_type( 'variable' ) && ! apply_filters( 'woocommerce_duplicate_product_exclude_children', false, $source ) ) {
-						$variations              = $this->duplicate_variations( $source, $duplicate, $meta_to_exclude, $sku_cursor, $lock_timeouts );
+						$variations              = $this->duplicate_variations( $source, $duplicate, $meta_to_exclude, $derive_sku, $sku_cursor, $lock_timeouts );
 						$total_var_failures     += $variations['failed'];
 						$sku_blanked_variations += $variations['sku_blanked'];
 						// As in core: listeners get the copy re-read with its variations in place.
@@ -445,6 +451,8 @@ class Operations_Service {
 	 * @param \WC_Product $new_parent      Newly created duplicate.
 	 * @param array       $meta_to_exclude The PARENT's excluded meta keys — see
 	 *                                     meta_keys_excluded_from_duplicate().
+	 * @param bool        $derive_sku      Whether copies get a SKU derived from the source's — see
+	 *                                     derives_duplicate_skus(). False leaves every copy blank.
 	 * @param array       $sku_cursor      Per-call SKU suffix cursor, shared by every source and
 	 *                                     copy of the call — see assign_duplicate_sku().
 	 * @param array       $lock_timeouts   Per-call set of SKU lock names that timed out — see
@@ -452,7 +460,7 @@ class Operations_Service {
 	 * @return array{failed: int, sku_blanked: int} Variation copies that failed, and saved
 	 *                                              copies of a SKU'd variation left without a SKU.
 	 */
-	private function duplicate_variations( \WC_Product $source, \WC_Product $new_parent, array $meta_to_exclude, array &$sku_cursor, array &$lock_timeouts ): array {
+	private function duplicate_variations( \WC_Product $source, \WC_Product $new_parent, array $meta_to_exclude, bool $derive_sku, array &$sku_cursor, array &$lock_timeouts ): array {
 		global $wpdb;
 
 		$sku_blanked = 0;
@@ -470,13 +478,16 @@ class Operations_Service {
 		// copy pays it, later copies find every key seeded. 'edit' context — see below. The parent
 		// copy is already saved, so a throw here (a third-party `query` filter) must not fail it:
 		// every key left unseeded is seeded per copy by assign_duplicate_sku(), under its guard.
-		try {
-			$this->seed_sku_cursor(
-				$sku_cursor,
-				array_map( static fn( \WC_Product $child ): string => $child->get_sku( 'edit' ), $children )
-			);
-		} catch ( \Throwable $e ) {
-			// Fall back to the per-copy seed — see above.
+		// Nothing to seed when copies are left blank.
+		if ( $derive_sku ) {
+			try {
+				$this->seed_sku_cursor(
+					$sku_cursor,
+					array_map( static fn( \WC_Product $child ): string => $child->get_sku( 'edit' ), $children )
+				);
+			} catch ( \Throwable $e ) {
+				// Fall back to the per-copy seed — see above.
+			}
 		}
 
 		// Slugs — see next_variation_slug(). One batched scan per copy, not per call: it reads
@@ -500,7 +511,8 @@ class Operations_Service {
 			}
 			// 'edit', not the default 'view': a variation's view-context SKU falls back to its
 			// PARENT's SKU, which would hand a SKU-less variation a derivative of the parent's.
-			$child_sku = $child->get_sku( 'edit' );
+			// Empty when copies are left blank — see duplicate_products().
+			$child_sku = $derive_sku ? $child->get_sku( 'edit' ) : '';
 			// Held from the SKU checks through the save — see acquire_sku_lock().
 			$sku_lock = self::acquire_sku_lock( $child_sku, $lock_timeouts );
 			try {
@@ -655,12 +667,26 @@ class Operations_Service {
 	}
 
 	/**
+	 * Whether duplicates get a SKU derived from the original's (the `duplicate_sku` setting's
+	 * 'original' mode, the default since 1.4.0) rather than none ('blank', the pre-1.4.0 behaviour,
+	 * #310). In 'blank' mode the callers pass an empty source SKU to assign_duplicate_sku(), so a
+	 * copy and each of its variations are saved without a SKU — WooCommerce then stores no `_sku`
+	 * row — and a `woocommerce_product_duplicate_before_save` listener can still set one.
+	 *
+	 * @return bool
+	 */
+	private static function derives_duplicate_skus(): bool {
+		return 'blank' !== Settings_Controller::get( 'duplicate_sku' );
+	}
+
+	/**
 	 * Give a duplicate a unique SKU derived from its source: `ABC` → `ABC-1`, `ABC-2`, …
 	 *
 	 * Mirrors WooCommerce core's own Duplicate (WC 10.5+ `WC_Admin_Duplicate_Product::
 	 * generate_unique_sku()`, which is private/@internal), so a copy stays in a SKU-filtered
 	 * grid ("contains" / "starts with") instead of vanishing on the post-duplicate refetch.
-	 * A source without a SKU gives a copy without one, as in core.
+	 * A source without a SKU gives a copy without one, as in core — and so does every source when
+	 * the site leaves duplicate SKUs empty: the callers then pass '' (derives_duplicate_skus()).
 	 *
 	 * `$cursor` maps a source SKU to the highest suffix handed out or probed. It is seeded once
 	 * per distinct SKU by seed_sku_cursor() — here lazily for a parent's SKU, in one batch per

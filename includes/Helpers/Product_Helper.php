@@ -236,13 +236,16 @@ class Product_Helper {
 		$created  = $product->get_date_created();
 		$modified = $product->get_date_modified();
 
-		$gallery_ids  = $product->get_gallery_image_ids();
+		// Canonical form (#319). WooCommerce reads _product_image_gallery through
+		// array_filter( explode() ) and wp_parse_id_list(), both key-preserving, so a
+		// stored "5,,7" or "5,5,7" reads back as [0 => 5, 2 => 7] and json-encodes as
+		// an object the gallery editor cannot read. The thumbnails are built from the
+		// same list so the two stay aligned.
+		$gallery_ids  = self::canonical_ref_ids( $product->get_gallery_image_ids(), 0 );
 		$gallery_urls = [];
-		if ( ! empty( $gallery_ids ) ) {
-			foreach ( $gallery_ids as $gid ) {
-				$url           = wp_get_attachment_image_url( (int) $gid, 'thumbnail' );
-				$gallery_urls[] = $url ?: '';
-			}
+		foreach ( $gallery_ids as $gid ) {
+			$url            = wp_get_attachment_image_url( $gid, 'thumbnail' );
+			$gallery_urls[] = $url ?: '';
 		}
 
 		// Linked products. 'edit' context — the view getters run through
@@ -270,8 +273,12 @@ class Product_Helper {
 			'global_unique_id'       => $product->get_global_unique_id( 'edit' ),
 			'type'                   => $product->get_type(),
 			'status'                 => $product->get_status(),
-			'regular_price'          => $product->get_regular_price(),
-			'sale_price'             => $product->get_sale_price(),
+			// 'edit' context: the stored base-currency price (#301). Currency switchers
+			// and pricing plugins filter the view getters (woocommerce_product_get_*),
+			// and the grid, the bulk engines and the export work from this value and
+			// write it back.
+			'regular_price'          => $product->get_regular_price( 'edit' ),
+			'sale_price'             => $product->get_sale_price( 'edit' ),
 			'stock_quantity'         => $product->get_stock_quantity(),
 			'stock_status'           => $product->get_stock_status(),
 			'catalog_visibility'     => $product->get_catalog_visibility(),
@@ -279,7 +286,7 @@ class Product_Helper {
 			'image_id'               => (int) $image_id,
 			'thumbnail_url'          => $thumbnail_url ?: '',
 			'permalink'              => get_permalink( $product_id ),
-			'gallery_image_ids'      => array_map( 'intval', $gallery_ids ),
+			'gallery_image_ids'      => $gallery_ids,
 			'gallery_thumbnail_urls' => $gallery_urls,
 			'variation_count'        => $variation_count,
 			'categories'             => $categories,
@@ -291,6 +298,12 @@ class Product_Helper {
 			'cross_sell_ids'         => self::project_product_refs( $cross_sell_ids, $ref_map ),
 			'description'            => $product->get_description(),
 			'short_description'      => $product->get_short_description(),
+			// Purchase note (#336). 'edit' context: the stored value, as History
+			// captures it — a woocommerce_product_get_purchase_note filter must not
+			// make the editable cell disagree with storage. Parent-only:
+			// deliberately omitted from format_variation(), because WooCommerce
+			// never reads a variation's own _purchase_note.
+			'purchase_note'          => $product->get_purchase_note( 'edit' ),
 			'weight'                 => $product->get_weight(),
 			'length'                 => $product->get_length(),
 			'width'                  => $product->get_width(),
@@ -445,6 +458,9 @@ class Product_Helper {
 	 * would let duplicates or junk in the leading entries eat the budget —
 	 * [5,5,5,7,9] with a limit of 3 must yield [5,7,9], not [5].
 	 *
+	 * This sanitises REQUEST id lists. The canonical form of a STORED id list
+	 * (upsells, cross-sells, gallery) is canonical_ref_ids() — keep them apart.
+	 *
 	 * @param int[]    $ids
 	 * @param int|null $limit Optional cap, applied to the normalised list.
 	 * @return int[]
@@ -457,6 +473,56 @@ class Product_Helper {
 		}
 
 		return $ids;
+	}
+
+	/**
+	 * The canonical form of a stored id list — upsell_ids, cross_sell_ids and
+	 * gallery_image_ids: positive ints only, deduped (FIRST occurrence wins),
+	 * self-reference dropped, re-indexed from 0.
+	 *
+	 * ONE definition for both halves of the Operation History contract (#156):
+	 * Product_Service::normalize_product_refs() persists linked products through
+	 * it, and Pro_History_Reader captures all three fields through it. Restore
+	 * compares the captured before-image against a fresh post-write read under
+	 * strict ===, so a capture in any other form than the one the write persists
+	 * reports a successful restore as failed and pins the field to a permanent
+	 * STATE_CONFLICT. WooCommerce core itself stores non-canonical lists —
+	 * set_upsell_ids() is array_filter() with no dedupe, imports leave gappy keys,
+	 * a CSV row can self-reference, a stored gallery "5,,7" reads back gappy — so
+	 * the form is enforced on BOTH sides, never assumed. See CLAUDE.md, "Reader ↔
+	 * normaliser canonical-form contract".
+	 *
+	 * Rules:
+	 *   - Order is data (WooCommerce renders upsells in stored order): never sort,
+	 *     never rebuild from a set.
+	 *   - No existence check: dead refs are kept, as WooCommerce keeps them.
+	 *   - IDEMPOTENT: canonical input comes back unchanged, so every list G2 wrote
+	 *     is untouched.
+	 *   - $self_id is the owner's id for upsells / cross-sells. Gallery passes 0:
+	 *     attachment ids live in another id space, and no positive id equals 0.
+	 *
+	 * Changing this form is a stored-data change: History before-images captured
+	 * under the old form would stop verifying on restore.
+	 *
+	 * Deliberately NOT built on normalize_product_ids(), the request-id sanitiser:
+	 * a change to request sanitising must never move what History captures.
+	 *
+	 * @param array $ids     Raw id list (may be duplicated, gappy-keyed or digit strings).
+	 * @param int   $self_id Owner id dropped from its own list; 0 to drop nothing.
+	 * @return int[] Positive ints, deduped, self dropped, re-indexed from 0.
+	 */
+	public static function canonical_ref_ids( array $ids, int $self_id ): array {
+		$seen = [];
+		foreach ( $ids as $id ) {
+			$id = (int) $id;
+			if ( $id <= 0 || $id === $self_id ) {
+				continue;
+			}
+			// First-occurrence dedupe; the value key preserves insertion order.
+			$seen[ $id ] = true;
+		}
+
+		return array_map( 'intval', array_keys( $seen ) );
 	}
 
 	/**
@@ -712,12 +778,19 @@ class Product_Helper {
 			'global_unique_id'       => $variation->get_global_unique_id( 'edit' ),
 			'type'                   => 'variation',
 			'status'                 => $variation->get_status(),
-			'regular_price'          => $variation->get_regular_price(),
-			'sale_price'             => $variation->get_sale_price(),
+			// 'edit' context: the stored price, not a currency-converted projection
+			// (woocommerce_product_variation_get_*). See format_product() (#301).
+			'regular_price'          => $variation->get_regular_price( 'edit' ),
+			'sale_price'             => $variation->get_sale_price( 'edit' ),
 			'stock_quantity'         => $variation->get_stock_quantity(),
 			'stock_status'           => $variation->get_stock_status(),
 			'catalog_visibility'     => $variation->get_catalog_visibility(),
 			'manage_stock'           => (bool) $variation->get_manage_stock( 'edit' ),
+			// View context, which is what WC_Product::validate_props() reads: 'parent'
+			// when the variation does not manage stock and its parent does. WooCommerce
+			// then derives the variation's stock status from the parent's stock, so the
+			// grid locks the cell (#327). Parent rows do not carry the key.
+			'parent_manages_stock'   => 'parent' === $variation->get_manage_stock(),
 			'image_id'               => (int) $image_id,
 			'thumbnail_url'          => $thumbnail_url ?: '',
 			'gallery_image_ids'      => [],

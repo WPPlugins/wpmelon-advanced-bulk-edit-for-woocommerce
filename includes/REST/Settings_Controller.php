@@ -17,7 +17,8 @@ class Settings_Controller extends \WP_REST_Controller {
 	protected $rest_base = 'settings';
 
 	/**
-	 * Setting definitions: key => [ type, default ].
+	 * Setting definitions: key => [ type, default ], plus `values` for an `enum` (its allowed
+	 * strings).
 	 */
 	private const SETTINGS = [
 		'delete_product_images' => [
@@ -31,6 +32,12 @@ class Settings_Controller extends \WP_REST_Controller {
 		'trigger_wp_save_hooks' => [
 			'type'    => 'boolean',
 			'default' => false,
+		],
+		// The SKU a duplicate and its variations get — see Operations_Service::duplicate_products().
+		'duplicate_sku' => [
+			'type'    => 'enum',
+			'values'  => [ 'original', 'blank' ],
+			'default' => 'original',
 		],
 	];
 
@@ -68,6 +75,9 @@ class Settings_Controller extends \WP_REST_Controller {
 
 			if ( 'boolean' === $schema['type'] ) {
 				$current[ $key ] = (bool) $value;
+			} elseif ( 'enum' === $schema['type'] && self::is_allowed( $schema, $value ) ) {
+				// Anything else is ignored, like an unknown key: the stored value stays.
+				$current[ $key ] = $value;
 			}
 		}
 
@@ -89,10 +99,27 @@ class Settings_Controller extends \WP_REST_Controller {
 
 		$result = [];
 		foreach ( self::SETTINGS as $key => $schema ) {
-			$result[ $key ] = array_key_exists( $key, $stored ) ? $stored[ $key ] : $schema['default'];
+			$value = array_key_exists( $key, $stored ) ? $stored[ $key ] : $schema['default'];
+			// A stored enum value outside its set (a hand-edited option) reads as the default, so
+			// no unknown mode reaches the page config or a service.
+			if ( 'enum' === $schema['type'] && ! self::is_allowed( $schema, $value ) ) {
+				$value = $schema['default'];
+			}
+			$result[ $key ] = $value;
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Whether `$value` is one of an enum setting's allowed strings.
+	 *
+	 * @param array $schema The setting's SETTINGS entry.
+	 * @param mixed $value  Candidate value.
+	 * @return bool
+	 */
+	private static function is_allowed( array $schema, $value ): bool {
+		return is_string( $value ) && in_array( $value, $schema['values'], true );
 	}
 
 	/**

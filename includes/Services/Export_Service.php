@@ -86,6 +86,7 @@ class Export_Service {
 		'tags'               => 'Tags',
 		'description'        => 'Description',
 		'short_description'  => 'Short Description',
+		'purchase_note'      => 'Purchase Note',
 		'weight'             => 'Weight',
 		'length'             => 'Length',
 		'width'              => 'Width',
@@ -417,6 +418,8 @@ class Export_Service {
 				// rather than blanking like stock_quantity.
 				return (string) (int) $value;
 
+			// purchase_note is deliberately NOT stripped (#336): it falls to the
+			// default branch so the links in it, and their URLs, survive the export.
 			case 'description':
 			case 'short_description':
 				return wp_strip_all_tags( (string) $value );
