@@ -242,6 +242,15 @@ class View_Service {
 		// views were already sanitized at their own create/update time.
 		$this->persist( $user_id, $views );
 
+		/**
+		 * Fires after a user's saved view was deleted (#374): Pro stops watching it
+		 * in Catalog Health, whatever path deleted it.
+		 *
+		 * @param int    $user_id The view's owner.
+		 * @param string $view_id The deleted view's id.
+		 */
+		do_action( 'wcabe_g2_view_deleted', $user_id, $view_id );
+
 		return true;
 	}
 
@@ -358,6 +367,17 @@ class View_Service {
 			$search_name_mode = 'all';
 		}
 
+		// Title operator (#352). An unknown one (an extension that is gone)
+		// reads as 'contains', and the term is sanitized the way the operator
+		// keeps it (an extension's pattern survives byte-exact). An operator
+		// behind an empty term canonicalizes to 'contains' — same
+		// phantom-"Modified" rationale as SKU below.
+		$search_name_operator = Product_Service::normalize_title_operator( $filters['search_name_operator'] ?? 'contains' );
+		$search_name          = Product_Service::sanitize_title_term( $filters['search_name'] ?? '', $search_name_operator );
+		if ( '' === $search_name ) {
+			$search_name_operator = 'contains';
+		}
+
 		// SKU match mode. '' is the legacy "auto" state (comma = exact, single
 		// value = partial), so an unknown mode falls back to it rather than to a
 		// concrete mode. Sanitize the term FIRST — sanitize_text_field trims, so
@@ -380,6 +400,14 @@ class View_Service {
 		$search_gtin_mode = $filters['search_gtin_mode'] ?? 'contains';
 		if ( '' === $search_gtin || ! in_array( $search_gtin_mode, Product_Service::GTIN_SEARCH_MODES, true ) ) {
 			$search_gtin_mode = 'contains';
+		}
+
+		// Catalog Health check (#367, rule 10): a registered id or ''. An id no
+		// check carries any more (Pro deactivated, a removed check) is dropped on
+		// save, as the client drops it on load.
+		$health_check = $filters['health_check'] ?? '';
+		if ( ! is_string( $health_check ) || ! in_array( $health_check, Health_Check_Registry::ids(), true ) ) {
+			$health_check = '';
 		}
 
 		// Category mode (#147). Same canonical form as the client's
@@ -410,12 +438,14 @@ class View_Service {
 
 		$sanitized = [
 			// Original fields.
-			'search_name'             => sanitize_text_field( $filters['search_name'] ?? '' ),
+			'search_name'             => $search_name,
+			'search_name_operator'    => $search_name_operator,
 			'search_name_mode'        => $search_name_mode,
 			'search_sku'              => $search_sku,
 			'search_sku_mode'         => $search_sku_mode,
 			'search_gtin'             => $search_gtin,
 			'search_gtin_mode'        => $search_gtin_mode,
+			'health_check'            => $health_check,
 			'category'                => $category,
 			'category_operator'       => $category_operator,
 			'tag'                     => array_map( 'absint', (array) ( $filters['tag'] ?? [] ) ),

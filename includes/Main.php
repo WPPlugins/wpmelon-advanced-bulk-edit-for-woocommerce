@@ -55,6 +55,9 @@ class Main {
 
 		// Black Friday 2026 notice on the Bulk Edit screen (#341) — Free only, sale phase only.
 		new Handlers\Upgrade_Offer_Notice_Handler();
+
+		// Catalog Health on the WordPress Dashboard (#371): the stored scan, never a new one.
+		new Handlers\Catalog_Health_Widget_Handler();
 	}
 
 	public function register_rest_routes(): void {
@@ -69,6 +72,7 @@ class Main {
 			new REST\User_Settings_Controller(),
 			new REST\Bulk_Jobs_Controller(),
 			new REST\Notices_Controller(),
+			new REST\Health_Controller(),
 		];
 
 		$controllers = apply_filters( 'wcabe_g2_rest_controllers', $controllers );

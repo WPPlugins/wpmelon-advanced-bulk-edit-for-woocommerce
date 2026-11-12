@@ -19,6 +19,9 @@ class User_Settings_Controller extends \WP_REST_Controller {
 	protected $namespace = 'wcabe/g2';
 	protected $rest_base = 'user-settings';
 
+	/** Entries kept in a bool_map setting, newest last. */
+	private const MAX_BOOL_MAP_ENTRIES = 500;
+
 	private const META_KEY = 'wcabe_g2_user_settings';
 
 	/**
@@ -67,6 +70,17 @@ class User_Settings_Controller extends \WP_REST_Controller {
 				'type'    => 'string',
 				'default' => 'comma',
 				'enum'    => array_keys( Export_Service::DELIMITERS ),
+			],
+			// Export columns the user set away from the grid: colId => checked. Only
+			// these are kept, so a saved view still decides every other column and
+			// the order. Nothing reads them on the server.
+			'exportColumnOverrides' => [ 'type' => 'bool_map', 'default' => null ],
+			// Mirrors EXPORT_SCOPES in assets/src/types/api.ts. Defaults to 'selected'
+			// so a selection exports as selected until the user picks otherwise.
+			'exportScope'         => [
+				'type'    => 'string',
+				'default' => 'selected',
+				'enum'    => [ 'all', 'selected' ],
 			],
 			// Products per save batch. Tier-neutral: Free stores and round-trips the
 			// mode without interpreting it — only Pro's saveChunkSizer registry slot
@@ -193,6 +207,14 @@ class User_Settings_Controller extends \WP_REST_Controller {
 					}
 					break;
 
+				case 'bool_map':
+					if ( null === $value ) {
+						$current[ $key ] = null;
+					} elseif ( is_array( $value ) ) {
+						$current[ $key ] = self::sanitize_bool_map( $value );
+					}
+					break;
+
 				case 'nullable_string':
 					// Preserve null/'' as null (don't (string)-cast) so the load-precedence
 					// marker (activeViewId !== null) stays meaningful.
@@ -219,6 +241,31 @@ class User_Settings_Controller extends \WP_REST_Controller {
 		// Return SCHEMA-only settings (get_all strips _rev) so _rev never surfaces
 		// to the client as a setting (R8.1).
 		return rest_ensure_response( self::get_all() );
+	}
+
+	/**
+	 * Keep the string-keyed boolean entries of a map, newest last, up to the cap.
+	 *
+	 * Overrides for a column that is gone stay stored on purpose (Pro's columns are
+	 * not mounted yet when an early export writes this map), so the cap is what
+	 * bounds it.
+	 *
+	 * @param array<mixed, mixed> $map Decoded request value.
+	 * @return array<string, bool>
+	 */
+	private static function sanitize_bool_map( array $map ): array {
+		$clean = [];
+		foreach ( $map as $key => $value ) {
+			if ( ! is_string( $key ) || ! is_bool( $value ) ) {
+				continue;
+			}
+			$key = sanitize_text_field( $key );
+			if ( '' !== $key ) {
+				$clean[ $key ] = $value;
+			}
+		}
+
+		return array_slice( $clean, -self::MAX_BOOL_MAP_ENTRIES, null, true );
 	}
 
 	/**

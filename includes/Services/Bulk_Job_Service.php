@@ -999,6 +999,7 @@ class Bulk_Job_Service {
 		$orderby            = (string) ( $request['orderby'] ?? 'id' );
 		$sort_dir           = (string) ( $request['sort_dir'] ?? 'desc' );
 		$job_context        = array_merge( $request, [ 'uuid' => (string) $job['uuid'] ] );
+		$health_check       = self::job_health_check( $request );
 
 		$engine = new Bulk_Engine(
 			new Bulk_Field_Registry(),
@@ -1018,10 +1019,13 @@ class Bulk_Job_Service {
 				$chunk_seq = $seq;
 				$items     = [];
 
-				$consumer = function ( array $rows ) use ( $engine, $operations, $job_context, &$items, &$seq, &$totals, &$detail ): void {
+				$consumer = function ( array $rows ) use ( $engine, $operations, $job_context, $health_check, &$items, &$seq, &$totals, &$detail ): void {
 					try {
+						// The row gate (#370): which rows have the check's problem, one read per chunk.
+						$members = null === $health_check ? null : self::health_members( $health_check, $rows );
 						foreach ( $rows as $row ) {
-							$item = $this->simulate_row( $engine, $row, $operations, $seq, $job_context, $detail );
+							$member = null === $members ? null : isset( $members[ (int) ( $row['id'] ?? 0 ) ] );
+							$item   = $this->simulate_row( $engine, $row, $operations, $seq, $job_context, $detail, $member );
 							++$totals[ $item['state'] ];
 							++$totals['scanned'];
 							$items[] = $item;
@@ -1111,12 +1115,28 @@ class Bulk_Job_Service {
 	 * @param int                  $seq         The row's position in the job.
 	 * @param array<string, mixed> $job_context The job, for the preview-detail filter.
 	 * @param array                $detail      The preview detail, updated in place.
+	 * @param bool|null            $member      With a Catalog Health check in the job's filters,
+	 *                                          whether the row has the problem; null without one.
 	 * @return array<string, mixed> The item.
 	 */
-	private function simulate_row( Bulk_Engine $engine, array $row, array $operations, int $seq, array $job_context, array &$detail ): array {
+	private function simulate_row( Bulk_Engine $engine, array $row, array $operations, int $seq, array $job_context, array &$detail, ?bool $member = null ): array {
+		// Every row is computed, member or not: a row context sees the family as apply replays it.
 		$result     = $engine->compute_row( $row, $operations, $seq );
 		$product_id = (int) ( $row['id'] ?? 0 );
-		[ 'state' => $state, 'changes' => $changes, 'messages' => $messages ] = $this->classify( $result, $product_id );
+		if ( null !== $member ) {
+			// Membership is a read the result depends on (rule 15): a row that stops
+			// matching before apply must read as drifted.
+			$result['reads']['@health'] = $member;
+		}
+		if ( false === $member ) {
+			// A row that surfaced without the problem (a parent through its variation):
+			// never classified, so never validated or written.
+			$state    = self::STATE_SKIPPED;
+			$changes  = [];
+			$messages = [ self::message( '', __( 'Does not have this problem.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ) ) ];
+		} else {
+			[ 'state' => $state, 'changes' => $changes, 'messages' => $messages ] = $this->classify( $result, $product_id );
+		}
 
 		$is_change = self::STATE_CHANGE === $state;
 		$item      = [
@@ -1157,7 +1177,15 @@ class Bulk_Job_Service {
 					'changes'  => $changes,
 					'messages' => $messages,
 					'dropped'  => array_values( array_map( 'strval', array_keys( array_diff_key( $result['changes'], $changes ) ) ) ),
-				]
+				],
+				// A row without the check's problem writes nothing: every operation field
+				// counts as skipped (rule 17), never as invalid or "already holds".
+				false === $member
+					? [
+						'invalid' => [],
+						'dropped' => array_values( array_unique( array_map( static fn( $op ): string => (string) ( $op['field'] ?? '' ), $operations ) ) ),
+					]
+					: []
 			),
 			$job_context
 		);
@@ -1511,7 +1539,8 @@ class Bulk_Job_Service {
 			}
 		}
 
-		[ $outcomes, $saves ] = $this->decide_rows( $engine, $rows, $held, $payloads, $operations );
+		$health_check         = self::job_health_check( self::decode( (string) $job['request_json'] ) );
+		[ $outcomes, $saves ] = $this->decide_rows( $engine, $rows, $held, $payloads, $operations, $health_check );
 
 		// Outcomes that need no save are recorded first: they hold whatever the save does.
 		foreach ( $outcomes as $seq => $outcome ) {
@@ -1598,10 +1627,11 @@ class Bulk_Job_Service {
 	 * @param array<int, array>      $rows       Items to hydrate, in job order.
 	 * @param array<int, string>     $held       seq => claim token: the items to decide.
 	 * @param array<int, array|null> $payloads   Settlement: seq => stored payload.
-	 * @param array                  $operations The operations.
+	 * @param array                  $operations   The operations.
+	 * @param string|null            $health_check The job's Catalog Health check (the row gate, #370), or null.
 	 * @return array{0: array<int, array{state: string, messages: array}>, 1: array<int, array{id: int, changes: array}>} Outcomes and saves, by seq.
 	 */
-	private function decide_rows( Bulk_Engine $engine, array $rows, array $held, array $payloads, array $operations ): array {
+	private function decide_rows( Bulk_Engine $engine, array $rows, array $held, array $payloads, array $operations, ?string $health_check = null ): array {
 		$outcomes = [];
 		$saves    = [];
 		if ( empty( $rows ) ) {
@@ -1617,12 +1647,22 @@ class Bulk_Job_Service {
 		];
 
 		$ids      = array_map( static fn( array $item ): int => (int) $item['product_id'], $rows );
-		$consumer = function ( array $formatted ) use ( $engine, $rows, $held, $payloads, $operations, $gone, $drifted, &$outcomes, &$saves ): void {
+		$held_ids = [];
+		foreach ( $rows as $item ) {
+			if ( isset( $held[ (int) $item['seq'] ] ) ) {
+				$held_ids[ (int) $item['product_id'] ] = true;
+			}
+		}
+		$consumer = function ( array $formatted ) use ( $engine, $rows, $held, $payloads, $operations, $gone, $drifted, $health_check, $held_ids, &$outcomes, &$saves ): void {
 			try {
 				$by_id = [];
 				foreach ( $formatted as $row ) {
 					$by_id[ (int) ( $row['id'] ?? 0 ) ] = $row;
 				}
+				// The row gate (#370): membership now, for the rows this step decides.
+				$members = null === $health_check
+					? null
+					: self::health_members( $health_check, array_values( array_intersect_key( $by_id, $held_ids ) ) );
 				foreach ( $rows as $item ) {
 					$seq     = (int) $item['seq'];
 					$is_held = isset( $held[ $seq ] );
@@ -1650,6 +1690,9 @@ class Bulk_Job_Service {
 							'messages' => [],
 						];
 						continue;
+					}
+					if ( null !== $members ) {
+						$result['reads']['@health'] = isset( $members[ (int) $item['product_id'] ] );
 					}
 					if ( ! hash_equals( (string) $item['fingerprint'], self::canonical_hash( $result['reads'] ) ) ) {
 						$outcomes[ $seq ] = $drifted;
@@ -2089,6 +2132,8 @@ class Bulk_Job_Service {
 				'name' => $owner ? (string) $owner->display_name : '',
 			],
 			'scope'              => (string) ( $request['scope'] ?? 'filters' ),
+			// The Catalog Health check the job was filtered by (#370), or null.
+			'health_check'       => self::job_health_check( $request ),
 			'include_variations' => ! empty( $request['include_variations'] ),
 			'matching'           => $matching,
 			// The preview counts parents scanned; the apply, the changes it settled.
@@ -2128,6 +2173,45 @@ class Bulk_Job_Service {
 			}
 		}
 		return $payload;
+	}
+
+	/**
+	 * The Catalog Health check a job is filtered by (#370), or null. Only a
+	 * filters-scope job has one: an ids-scope job runs on the rows the user picked.
+	 *
+	 * @param array<string, mixed> $request The job's stored request.
+	 */
+	private static function job_health_check( array $request ): ?string {
+		if ( 'ids' === ( $request['scope'] ?? '' ) ) {
+			return null;
+		}
+		$check = $request['filters']['health_check'] ?? '';
+		return is_string( $check ) && '' !== $check ? $check : null;
+	}
+
+	/**
+	 * The bulk-job row gate (#370; design §5.5): which of these formatted rows
+	 * have the check's problem — products and parents by the check's own
+	 * predicate, variations by its child predicate. A parent the grid lists
+	 * because one of its variations has the problem is not a member.
+	 *
+	 * @param string                           $check The check id.
+	 * @param array<int, array<string, mixed>> $rows  Formatted rows.
+	 * @return array<int, true> Member ids, as keys.
+	 * @throws Filter_Match_Exception When no check has that id or the read fails: the step fails, never guesses.
+	 */
+	private static function health_members( string $check, array $rows ): array {
+		$products   = [];
+		$variations = [];
+		foreach ( $rows as $row ) {
+			if ( 'variation' === ( $row['type'] ?? '' ) ) {
+				$variations[] = (int) ( $row['id'] ?? 0 );
+			} else {
+				$products[] = (int) ( $row['id'] ?? 0 );
+			}
+		}
+		return Product_Service::health_check_product_members( $check, $products )
+			+ Product_Service::health_check_variation_members( $check, $variations );
 	}
 
 	/**

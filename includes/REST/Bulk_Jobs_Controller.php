@@ -175,8 +175,9 @@ class Bulk_Jobs_Controller extends \WP_REST_Controller {
 		try {
 			$result = $this->service()->create( $args, get_current_user_id() );
 		} catch ( \RuntimeException $e ) {
-			// The only exception create() lets through: the products query lost its filters.
-			return Products_Controller::query_scope_lost_error( $e );
+			// The only exceptions create() lets through: the products query lost its
+			// filters, or an extension filter could not decide what matches (#352).
+			return Products_Controller::query_error( $e );
 		}
 
 		return is_wp_error( $result ) ? $result : new \WP_REST_Response( $result, 201 );

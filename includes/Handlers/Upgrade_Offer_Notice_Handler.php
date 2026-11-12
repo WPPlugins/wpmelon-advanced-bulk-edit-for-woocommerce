@@ -18,9 +18,6 @@ defined( 'ABSPATH' ) || exit;
 
 class Upgrade_Offer_Notice_Handler {
 
-	/** The Bulk Edit screen, the plugin's only admin screen. */
-	private const SCREEN_ID = 'woocommerce_page_wcabe-g2';
-
 	private const SCRIPT_HANDLE = 'wcabe-g2-notice-dismiss';
 
 	public function __construct() {
@@ -33,8 +30,7 @@ class Upgrade_Offer_Notice_Handler {
 	 */
 	public static function should_show( string $phase, ?\WP_Screen $screen, int $user_id ): bool {
 		return Upgrade_Offer::PHASE_SALE === $phase
-			&& null !== $screen
-			&& self::SCREEN_ID === $screen->id
+			&& \WCABE_G2\Admin::is_plugin_screen( $screen )
 			&& user_can( $user_id, 'manage_woocommerce' )
 			&& ! Notices_Controller::is_dismissed( $user_id, Upgrade_Offer::NOTICE_ID );
 	}

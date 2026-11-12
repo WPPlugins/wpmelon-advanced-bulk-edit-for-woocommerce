@@ -15,13 +15,13 @@ defined( 'ABSPATH' ) || exit;
  * price, discount or sale date is written anywhere else.
  *
  * Nothing is fetched: the sale dates are fixed and compared against the
- * server clock (UTC). From SALE_END on, every surface renders as it did before
- * the campaign. Pro shows none of it.
+ * server clock (UTC). From SALE_END on, every surface shows the regular offer
+ * again, without any sale content. Pro shows none of it.
  */
 class Upgrade_Offer {
 
-	public const PRICE_YEARLY   = '$69';
-	public const PRICE_LIFETIME = '$249';
+	public const PRICE_YEARLY   = '$49';
+	public const PRICE_LIFETIME = '$149';
 
 	public const DISCOUNT_FIRST_YEAR = '30%';
 	public const DISCOUNT_LIFETIME   = '15%';
@@ -74,7 +74,7 @@ class Upgrade_Offer {
 
 	/**
 	 * The upgrade dialog's part of window.wcabeG2. Outside the campaign it
-	 * carries only what the dialog showed before it.
+	 * carries only the regular offer (prices and the pricing link).
 	 *
 	 * @return array<string, string>
 	 */

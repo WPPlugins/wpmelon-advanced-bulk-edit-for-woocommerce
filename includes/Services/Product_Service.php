@@ -19,6 +19,15 @@ class Product_Service {
 	/** Allowed Title-search match modes. */
 	public const TITLE_SEARCH_MODES = [ 'phrase', 'all', 'any' ];
 
+	/**
+	 * Free's Title-search match operators (mirrors TitleSearchOperator in TS,
+	 * #352): legacy WCABE's title operators, and the SKU / GTIN modes. The word
+	 * modes (TITLE_SEARCH_MODES) apply to 'contains' and 'not_contains' only. An
+	 * extension adds its own operators through `wcabe_g2_title_search_operators`
+	 * (title_search_extensions()); these five can be neither overridden nor removed.
+	 */
+	public const TITLE_SEARCH_OPERATORS = [ 'contains', 'is_exactly', 'not_contains', 'starts_with', 'ends_with' ];
+
 	/** Allowed Category filter modes (mirrors CategoryOperator in TS). 'in' is the default. */
 	public const CATEGORY_OPERATORS = [ 'in', 'not_in' ];
 
@@ -135,6 +144,123 @@ class Product_Service {
 	 */
 	public static function normalize_gtin_mode( $mode ): string {
 		return is_string( $mode ) && in_array( $mode, self::GTIN_SEARCH_MODES, true ) ? $mode : 'contains';
+	}
+
+	/**
+	 * The extension Title-search operators (#352), keyed by operator.
+	 *
+	 * Filtered through `wcabe_g2_title_search_operators`. Each entry:
+	 * - `matching_ids` (required): callable( string $term, array $filters ):
+	 *   int[]|\WP_Error — the product (parent) ids whose title matches. The
+	 *   query is restricted to them. A WP_Error stops the query with its message
+	 *   (Filter_Match_Exception); any other return matches nothing, so an
+	 *   extension failure never widens what a page, an export or a bulk job selects.
+	 * - `sanitize` (optional): callable( string $raw ): string. Defaults to
+	 *   sanitize_text_field(), which a pattern language may not survive.
+	 * - `validate` (optional): callable( string $term ): true|\WP_Error. Runs on
+	 *   the REST routes before the query; a WP_Error there is a 400.
+	 *
+	 * Malformed entries, and entries named like one of Free's operators, are
+	 * dropped with _doing_it_wrong(). Deliberately not memoised, like the sort
+	 * spec table: it is read a few times per request and is cheap.
+	 *
+	 * @return array<string, array<string, callable>>
+	 */
+	public static function title_search_extensions(): array {
+		/**
+		 * Filter the extension Title-search operators (see above for the entry shape).
+		 *
+		 * @param array<string, array<string, callable>> $operators
+		 */
+		$operators = apply_filters( 'wcabe_g2_title_search_operators', [] );
+		if ( ! is_array( $operators ) ) {
+			return [];
+		}
+
+		$valid = [];
+		foreach ( $operators as $operator => $entry ) {
+			$problem = self::validate_title_search_extension( $operator, $entry );
+			if ( null !== $problem ) {
+				_doing_it_wrong(
+					__METHOD__,
+					esc_html( sprintf( 'Title search operator "%s" dropped: %s.', (string) $operator, $problem ) ),
+					'1.0.0'
+				);
+				continue;
+			}
+			$valid[ $operator ] = $entry;
+		}
+		return $valid;
+	}
+
+	/**
+	 * Shape check for one `wcabe_g2_title_search_operators` entry.
+	 *
+	 * @param mixed $operator The entry's key.
+	 * @param mixed $entry    The entry.
+	 * @return string|null Human-readable problem, or null when the entry is valid.
+	 */
+	private static function validate_title_search_extension( $operator, $entry ): ?string {
+		if ( ! is_string( $operator ) || '' === $operator || sanitize_key( $operator ) !== $operator ) {
+			return 'the operator must be a sanitize_key()-clean string';
+		}
+		if ( in_array( $operator, self::TITLE_SEARCH_OPERATORS, true ) ) {
+			return 'the operator is one of the built-in operators';
+		}
+		if ( ! is_array( $entry ) || ! isset( $entry['matching_ids'] ) || ! is_callable( $entry['matching_ids'] ) ) {
+			return 'matching_ids is not callable';
+		}
+		foreach ( [ 'sanitize', 'validate' ] as $slot ) {
+			if ( isset( $entry[ $slot ] ) && ! is_callable( $entry[ $slot ] ) ) {
+				return $slot . ' is not callable';
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Normalise a raw search_name_operator to a known operator: one of Free's or
+	 * a registered extension's, else 'contains'. An extension that is gone (Pro
+	 * deactivated under a saved view) reads as Contains, like an invalid SKU
+	 * mode reads as auto. Untyped for the same reason as normalize_sku_mode().
+	 *
+	 * @param mixed $operator Raw filter value.
+	 * @return string
+	 */
+	public static function normalize_title_operator( $operator ): string {
+		if ( ! is_string( $operator ) || '' === $operator ) {
+			return 'contains';
+		}
+		if ( in_array( $operator, self::TITLE_SEARCH_OPERATORS, true ) || isset( self::title_search_extensions()[ $operator ] ) ) {
+			return $operator;
+		}
+		return 'contains';
+	}
+
+	/**
+	 * The Title-search term as the given operator keeps it (#352): Free's
+	 * operators take sanitize_text_field(), an extension its own `sanitize`
+	 * (sanitize_text_field() by default). The REST routes, the query and saved
+	 * views all sanitize the term here, so a pattern an extension keeps
+	 * byte-exact is never mangled by one of them.
+	 *
+	 * @param mixed  $raw      Raw term.
+	 * @param string $operator A normalized operator (normalize_title_operator()).
+	 * @return string
+	 */
+	public static function sanitize_title_term( $raw, string $operator ): string {
+		if ( ! is_scalar( $raw ) ) {
+			return '';
+		}
+		$raw       = (string) $raw;
+		$extension = in_array( $operator, self::TITLE_SEARCH_OPERATORS, true )
+			? null
+			: ( self::title_search_extensions()[ $operator ] ?? null );
+		if ( null === $extension || ! isset( $extension['sanitize'] ) ) {
+			return sanitize_text_field( $raw );
+		}
+		$term = call_user_func( $extension['sanitize'], $raw );
+		return is_string( $term ) ? $term : '';
 	}
 
 	/**
@@ -502,10 +628,13 @@ class Product_Service {
 	 *                    FOUND_ROWS (the export's one-shot catalogue selection).
 	 * IDS_ALL_VARIABLE — every matching VARIABLE parent id, unbounded, unsorted (the
 	 *                    variation-total helper).
+	 * COUNT            — nothing runs: the final SQL of the unbounded ids query is
+	 *                    captured and returned for count_products() (#367).
 	 */
 	private const QUERY_MODE_PAGE             = 'page';
 	private const QUERY_MODE_IDS              = 'ids';
 	private const QUERY_MODE_IDS_ALL_VARIABLE = 'ids_all_variable';
+	private const QUERY_MODE_COUNT            = 'count';
 
 	/**
 	 * Most matching _stock_status rows the stock-status pre-read (#276) may
@@ -827,7 +956,10 @@ class Product_Service {
 	 *
 	 * `is_approximate` is true when variation-level filters are active: the raw
 	 * COUNT does not replicate variation_matches_filters(), so the figure is an
-	 * upper bound.
+	 * upper bound. Under a Catalog Health check (#376) the figure is the check's
+	 * published matching variations, the rows the variation gate keeps
+	 * (count_health_variation_rows()), exact unless another variation-level
+	 * filter is active; if that count fails, the upper bound is returned.
 	 *
 	 * @param array $filters Sanitized filters, as for get_products().
 	 * @return array{variation_count: int, is_approximate: bool}|null Null when the
@@ -843,6 +975,33 @@ class Product_Service {
 		 */
 		if ( ! (bool) apply_filters( 'wcabe_g2_compute_variation_total', true, $filters ) ) {
 			return null;
+		}
+
+		// A products-only health check shows no variation rows (#367): the figure
+		// is an exact zero, whatever matches.
+		if ( isset( $filters['health_check'] ) && '' !== (string) $filters['health_check'] ) {
+			$check = self::require_health_check( (string) $filters['health_check'] );
+			if ( ! isset( $check['child'] ) || ! Health_Check_Registry::applies( $check ) ) {
+				return [
+					'variation_count' => 0,
+					'is_approximate'  => false,
+				];
+			}
+
+			// #376: the rows the variation gate keeps are exactly what the scan
+			// counts (count_health_variation_rows()), so the figure is exact unless
+			// another variation-level filter narrows the rows further. It runs under
+			// the scan's statement budget: a timeout or a failure falls back to the
+			// upper bound below, never to 0.
+			$exact = $this->count_health_variation_rows( (string) $filters['health_check'], $filters, Health_Scan_Service::budget_ms() );
+			if ( null === $exact['error'] ) {
+				$others = $filters;
+				unset( $others['health_check'] );
+				return [
+					'variation_count' => (int) $exact['count'],
+					'is_approximate'  => $this->has_variation_meta_filters( $others ),
+				];
+			}
 		}
 
 		// Detection scope for the postmeta index hint (see enter_postmeta_index_scope()).
@@ -865,6 +1024,365 @@ class Product_Service {
 		} finally {
 			self::leave_postmeta_index_scope();
 		}
+	}
+
+	/**
+	 * How many products match the filters, as the products route counts them
+	 * (grid rows: parents, not variations), without loading any (#367).
+	 *
+	 * The query is built through get_products_wc_crud() exactly as a page would be
+	 * (QUERY_MODE_COUNT captures its SQL instead of running it) and counted as a
+	 * statement of its own, so a failure is visible: inside wc_get_products() a
+	 * killed statement would read as an empty, zero-total result.
+	 *
+	 * @param array $filters            Sanitized filters, as for get_products().
+	 * @param bool  $include_variations As for get_products().
+	 * @param int   $timeout_ms         Statement timeout in milliseconds; 0 for none.
+	 * @return array{count: int|null, error: string|null} `error` is null, 'timeout'
+	 *         (the statement timeout fired) or 'failed'; `count` is null with an error.
+	 * @throws Filter_Match_Exception For an unknown health check or an extension's
+	 *         failed match, as get_products() does.
+	 * @throws \RuntimeException When a plugin rebuilt the products query and its
+	 *         filters were lost (see the lost-token check in get_products_wc_crud()).
+	 */
+	public function count_products( array $filters, bool $include_variations, int $timeout_ms = 0 ): array {
+		global $wpdb;
+
+		return $this->count_over_products_query(
+			$filters,
+			$include_variations,
+			$timeout_ms,
+			static fn( string $request ): string => 'COUNT(*) AS wcabe_count FROM ( ' . $request . ' ) wcabe_counted',
+			'Could not count the matching products.'
+		);
+	}
+
+	/**
+	 * How many variation rows a Catalog Health check adds under the products the
+	 * filters match (#368): the published variations of those products that are
+	 * variable and that the check's child predicate matches — the rows the grid
+	 * shows with Include variations on. Counted over the products query itself,
+	 * so it narrows like the grid (language, visibility).
+	 *
+	 * @param string $id         Check id (with a child predicate).
+	 * @param array  $filters    Sanitized filters, including `health_check` => $id.
+	 * @param int    $timeout_ms Statement timeout in milliseconds; 0 for none.
+	 * @return array{count: int|null, error: string|null} As count_products().
+	 * @throws Filter_Match_Exception For an unknown check, as count_products().
+	 */
+	public function count_health_variation_rows( string $id, array $filters, int $timeout_ms = 0 ): array {
+		global $wpdb;
+		$check = self::require_health_check( $id );
+		if ( ! isset( $check['child'] ) || ! Health_Check_Registry::applies( $check ) ) {
+			return [
+				'count' => 0,
+				'error' => null,
+			];
+		}
+		$child       = self::health_predicate( $check, 'child' );
+		$is_variable = self::sql_has_product_type( $wpdb, self::get_variable_product_types() );
+
+		return $this->count_over_products_query(
+			$filters,
+			true,
+			$timeout_ms,
+			static fn( string $request ): string => "COUNT(*) AS wcabe_count FROM {$wpdb->posts}"
+				. " INNER JOIN {$wpdb->posts} c ON c.post_parent = {$wpdb->posts}.ID"
+				. " AND c.post_type = 'product_variation' AND c.post_status = 'publish'"
+				. " WHERE {$wpdb->posts}.ID IN ( SELECT wcabe_parents.ID FROM ( {$request} ) wcabe_parents )"
+				. " AND {$is_variable} AND ( {$child} )",
+			'Could not count the variation rows of a health check.'
+		);
+	}
+
+	/**
+	 * Build the products query for $filters without running it (QUERY_MODE_COUNT)
+	 * and run `SELECT {$select( $request )}` over its SQL as a statement of its
+	 * own, under the statement timeout. A failure is an error, never 0.
+	 *
+	 * @param callable(string): string $select Builds the select list and the rest of
+	 *                                         the statement from the captured SQL.
+	 * @return array{count: int|null, error: string|null}
+	 */
+	private function count_over_products_query( array $filters, bool $include_variations, int $timeout_ms, callable $select, string $on_error ): array {
+		global $wpdb;
+
+		self::enter_postmeta_index_scope();
+		try {
+			$result = $this->get_products_wc_crud( 1, -1, $filters, $include_variations, self::QUERY_MODE_COUNT );
+
+			// The filters provably match nothing (an early return before any query).
+			if ( ! empty( $result['empty'] ) ) {
+				return [
+					'count' => 0,
+					'error' => null,
+				];
+			}
+
+			$request = (string) ( $result['request'] ?? '' );
+			if ( '' === $request ) {
+				return [
+					'count' => null,
+					'error' => 'failed',
+				];
+			}
+
+			list( $prefix, $hint ) = self::statement_timeout_hint( $timeout_ms, (string) $wpdb->db_server_info() );
+			$timed_out             = false;
+			$rows                  = self::run_chunk_query( $prefix . 'SELECT' . $hint . ' ' . $select( $request ), $on_error, $timed_out );
+		} finally {
+			self::leave_postmeta_index_scope();
+		}
+
+		if ( null === $rows ) {
+			return [
+				'count' => null,
+				'error' => $timed_out ? 'timeout' : 'failed',
+			];
+		}
+
+		return [
+			'count' => (int) ( $rows[0]->wcabe_count ?? 0 ),
+			'error' => null,
+		];
+	}
+
+	/**
+	 * Whether a server error message is a statement timeout: MySQL's
+	 * ER_QUERY_TIMEOUT 3024 ("… maximum statement execution time exceeded",
+	 * MAX_EXECUTION_TIME) or MariaDB's ER_STATEMENT_TIMEOUT 1969 ("… (max_statement_time
+	 * exceeded)"). Read from the message, not the error number: Free makes no
+	 * direct mysqli call (#378, WP.org Plugin Check). A server with translated
+	 * messages reads as an ordinary failure — still an error, never a count.
+	 */
+	public static function is_statement_timeout_error( string $message ): bool {
+		$message = strtolower( $message );
+		return str_contains( $message, 'maximum statement execution time exceeded' )
+			|| str_contains( $message, 'max_statement_time exceeded' );
+	}
+
+	/**
+	 * The statement-timeout syntax for this server, as [ prefix, hint ]: MySQL
+	 * 5.7.8+ takes an optimizer hint after SELECT, MariaDB 10.1.2+ a SET STATEMENT
+	 * prefix (in seconds); anything else gets none (the statement runs to the end).
+	 * Pure, so the three cases are testable without three servers.
+	 *
+	 * @param int    $timeout_ms  Milliseconds; 0 or less for none.
+	 * @param string $server_info $wpdb->db_server_info().
+	 * @return array{0: string, 1: string}
+	 */
+	public static function statement_timeout_hint( int $timeout_ms, string $server_info ): array {
+		if ( $timeout_ms <= 0 ) {
+			return [ '', '' ];
+		}
+		if ( false !== stripos( $server_info, 'mariadb' ) ) {
+			if ( preg_match( '/(\d+)\.(\d+)\.(\d+)-MariaDB/i', $server_info, $m ) && version_compare( "{$m[1]}.{$m[2]}.{$m[3]}", '10.1.2', '>=' ) ) {
+				return [ 'SET STATEMENT max_statement_time=' . rtrim( rtrim( sprintf( '%.3F', $timeout_ms / 1000 ), '0' ), '.' ) . ' FOR ', '' ];
+			}
+			return [ '', '' ];
+		}
+		if ( preg_match( '/^(\d+)\.(\d+)\.(\d+)/', $server_info, $m ) && version_compare( "{$m[1]}.{$m[2]}.{$m[3]}", '5.7.8', '>=' ) ) {
+			return [ '', ' /*+ MAX_EXECUTION_TIME(' . $timeout_ms . ') */' ];
+		}
+		return [ '', '' ];
+	}
+
+	/**
+	 * Run $fn inside a postmeta index detection scope (see
+	 * enter_postmeta_index_scope()), for services outside this class that build
+	 * predicates with sql_postmeta_by_post_id() — the Catalog Health scan and the
+	 * bulk-job row gate (#367).
+	 *
+	 * @template T
+	 * @param callable(): T $fn
+	 * @return T
+	 */
+	public static function in_postmeta_index_scope( callable $fn ) {
+		self::enter_postmeta_index_scope();
+		try {
+			return $fn();
+		} finally {
+			self::leave_postmeta_index_scope();
+		}
+	}
+
+	/**
+	 * The WHERE predicate of a Catalog Health check (#367): the row's own problem,
+	 * OR a variable row with a published variation that has it. A check that does
+	 * not apply on this site matches nothing.
+	 *
+	 * @param string $id Check id.
+	 * @return string
+	 * @throws Filter_Match_Exception When no check has that id.
+	 */
+	private static function health_check_clause( string $id ): string {
+		global $wpdb;
+
+		$check = self::require_health_check( $id );
+		if ( ! Health_Check_Registry::applies( $check ) ) {
+			return '1 = 0';
+		}
+
+		$parts = [];
+		if ( isset( $check['own'] ) ) {
+			$parts[] = '( ' . self::health_predicate( $check, 'own' ) . ' )';
+		}
+		if ( isset( $check['child'] ) ) {
+			$parts[] = '( ' . self::sql_has_product_type( $wpdb, self::get_variable_product_types() )
+				. " AND EXISTS ( SELECT 1 FROM {$wpdb->posts} c WHERE c.post_parent = {$wpdb->posts}.ID"
+				. " AND c.post_type = 'product_variation' AND c.post_status = 'publish'"
+				. ' AND ( ' . self::health_predicate( $check, 'child' ) . ' ) ) )';
+		}
+
+		return '( ' . implode( ' OR ', $parts ) . ' )';
+	}
+
+	/**
+	 * A check's own or child predicate. An extension's callback that returns
+	 * anything but a non-empty string would turn into broken SQL (an empty grid
+	 * while the count fails), so it is refused here instead.
+	 *
+	 * @param array<string, mixed> $check The check.
+	 * @param string               $slot  'own' or 'child'.
+	 * @return string
+	 * @throws Filter_Match_Exception When the predicate is not a non-empty string.
+	 */
+	private static function health_predicate( array $check, string $slot ): string {
+		global $wpdb;
+		$sql = call_user_func( $check[ $slot ], $wpdb );
+		if ( ! is_string( $sql ) || '' === trim( $sql ) ) {
+			throw new Filter_Match_Exception(
+				esc_html( sprintf( 'The health check "%s" returned no %s predicate.', sanitize_key( (string) $check['id'] ), $slot ) )
+			);
+		}
+		return $sql;
+	}
+
+	/**
+	 * The registered check with this id.
+	 *
+	 * @param string $id Check id.
+	 * @return array<string, mixed>
+	 * @throws Filter_Match_Exception When no check has that id.
+	 */
+	private static function require_health_check( string $id ): array {
+		$check = Health_Check_Registry::get( $id );
+		if ( null === $check ) {
+			throw new Filter_Match_Exception(
+				esc_html( sprintf( 'Unknown health check "%s".', sanitize_key( $id ) ) )
+			);
+		}
+		return $check;
+	}
+
+	/**
+	 * Which of these variations have the check's problem (#367): the published
+	 * ones its child predicate matches. A check without a child predicate, or one
+	 * that does not apply, has none. Chunked on the child ids, like the narrowing
+	 * query (never on post_parent: a woocommerce_get_children filter may list a
+	 * child under another parent).
+	 *
+	 * @param string $id            Check id.
+	 * @param int[]  $variation_ids Variation ids.
+	 * @return array<int, true> The matching ids, as keys.
+	 * @throws Filter_Match_Exception When no check has that id, or the read fails.
+	 */
+	public static function health_check_variation_members( string $id, array $variation_ids ): array {
+		global $wpdb;
+
+		$check = self::require_health_check( $id );
+		$ids   = array_values( array_unique( array_filter( array_map( 'intval', $variation_ids ), static fn( int $v ): bool => $v > 0 ) ) );
+		if ( empty( $ids ) || ! isset( $check['child'] ) || ! Health_Check_Registry::applies( $check ) ) {
+			return [];
+		}
+
+		$members = [];
+		return self::in_postmeta_index_scope(
+			static function () use ( $wpdb, $check, $ids, &$members ): array {
+				$predicate = self::health_predicate( $check, 'child' );
+				foreach ( array_chunk( $ids, 500 ) as $chunk ) {
+					$rows = self::run_chunk_query(
+						"SELECT /* wcabe_g2_health_gate */ c.ID FROM {$wpdb->posts} c WHERE c.ID IN ( " . implode( ',', $chunk ) . ' )'
+						. " AND c.post_type = 'product_variation' AND c.post_status = 'publish' AND ( {$predicate} )",
+						'Could not evaluate the health check for variations.'
+					);
+					if ( null === $rows ) {
+						throw new Filter_Match_Exception( esc_html__( 'Could not evaluate the health check. Please try again.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ) );
+					}
+					foreach ( $rows as $row ) {
+						$members[ (int) $row->ID ] = true;
+					}
+				}
+				return $members;
+			}
+		);
+	}
+
+	/**
+	 * Which of these products (simple products and parents) have the check's
+	 * problem themselves (#367): its own predicate over their ids. A check
+	 * without an own predicate, or one that does not apply, has none.
+	 *
+	 * @param string $id          Check id.
+	 * @param int[]  $product_ids Product ids.
+	 * @return array<int, true> The matching ids, as keys.
+	 * @throws Filter_Match_Exception When no check has that id, or the read fails.
+	 */
+	public static function health_check_product_members( string $id, array $product_ids ): array {
+		global $wpdb;
+
+		$check = self::require_health_check( $id );
+		$ids   = array_values( array_unique( array_filter( array_map( 'intval', $product_ids ), static fn( int $v ): bool => $v > 0 ) ) );
+		if ( empty( $ids ) || ! isset( $check['own'] ) || ! Health_Check_Registry::applies( $check ) ) {
+			return [];
+		}
+
+		$members = [];
+		return self::in_postmeta_index_scope(
+			static function () use ( $wpdb, $check, $ids, &$members ): array {
+				$predicate = self::health_predicate( $check, 'own' );
+				foreach ( array_chunk( $ids, 500 ) as $chunk ) {
+					$rows = self::run_chunk_query(
+						"SELECT /* wcabe_g2_health_own */ {$wpdb->posts}.ID FROM {$wpdb->posts} WHERE {$wpdb->posts}.ID IN ( " . implode( ',', $chunk ) . ' )'
+						. " AND ( {$predicate} )",
+						'Could not evaluate the health check for products.'
+					);
+					if ( null === $rows ) {
+						throw new Filter_Match_Exception( esc_html__( 'Could not evaluate the health check. Please try again.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ) );
+					}
+					foreach ( $rows as $row ) {
+						$members[ (int) $row->ID ] = true;
+					}
+				}
+				return $members;
+			}
+		);
+	}
+
+	/**
+	 * Narrow each parent's children to the variations that have the check's
+	 * problem (#367). A parent left with none keeps an empty list, never an unset
+	 * key (which would re-expand to every child).
+	 *
+	 * @param array<int, int[]> $children_map Parent id => child ids.
+	 * @param string            $id           Check id.
+	 * @return array<int, int[]>
+	 */
+	private function gate_children_by_health_check( array $children_map, string $id ): array {
+		$all = [];
+		foreach ( $children_map as $children ) {
+			foreach ( (array) $children as $child ) {
+				$all[] = (int) $child;
+			}
+		}
+		$members = self::health_check_variation_members( $id, $all );
+
+		foreach ( $children_map as $parent => $children ) {
+			$children_map[ $parent ] = array_values(
+				array_filter( (array) $children, static fn( $child ): bool => isset( $members[ (int) $child ] ) )
+			);
+		}
+		return $children_map;
 	}
 
 	/**
@@ -995,6 +1513,13 @@ class Product_Service {
 			&& (bool) apply_filters( 'wcabe_g2_sql_narrow_variations', true, $filters )
 		) {
 			$children_map = $this->narrow_children_by_sql( $children_map, $child_spec );
+		}
+
+		// Catalog Health gate (#367): under a matching parent only the variations
+		// that have the problem. Not an optimisation like the narrowing above, so
+		// not behind its kill switch: it decides which rows exist.
+		if ( isset( $filters['health_check'] ) && '' !== (string) $filters['health_check'] ) {
+			$children_map = $this->gate_children_by_health_check( $children_map, (string) $filters['health_check'] );
 		}
 
 		// Order each parent's surviving children by the sort column's displayed
@@ -3317,6 +3842,7 @@ class Product_Service {
 				'products'    => [],
 				'total'       => 0,
 				'total_pages' => 1,
+				'empty'       => true,
 			];
 		}
 
@@ -3344,6 +3870,19 @@ class Product_Service {
 			$args['limit']    = $per_page;
 			$args['paginate'] = false;
 			$args['return']   = 'ids';
+		}
+
+		// Count (#367): the unbounded ids query, never executed — the capture below
+		// takes its SQL, and count_products() counts it as a statement of its own.
+		if ( self::QUERY_MODE_COUNT === $mode ) {
+			$args['page']     = 1;
+			$args['limit']    = -1;
+			$args['paginate'] = false;
+			$args['return']   = 'ids';
+			// The capture answers with an empty list, and WP_Query would cache that
+			// under its query vars + SQL: a later unbounded ids query with the same
+			// vars (the variation count's) would read it. Never cache this one.
+			$args['cache_results'] = false;
 		}
 
 		if ( $ids_only_all_variable ) {
@@ -3423,7 +3962,10 @@ class Product_Service {
 		}
 
 		// Search filters — handled via posts_join/posts_where hooks below.
-		$search_name_term = ! empty( $filters['search_name'] ) ? sanitize_text_field( $filters['search_name'] ) : '';
+		// Title operator (#352): one of Free's (SQL below) or an extension's
+		// (its matching_ids). The term is sanitized the way the operator keeps it.
+		$search_name_operator = self::normalize_title_operator( $filters['search_name_operator'] ?? '' );
+		$search_name_term     = ! empty( $filters['search_name'] ) ? self::sanitize_title_term( $filters['search_name'], $search_name_operator ) : '';
 		// Title match mode: 'all' (every word, AND, default), 'any' (any word, OR), 'phrase' (whole-term LIKE).
 		$search_name_mode = isset( $filters['search_name_mode'] ) && in_array( $filters['search_name_mode'], self::TITLE_SEARCH_MODES, true )
 			? $filters['search_name_mode']
@@ -3969,7 +4511,9 @@ class Product_Service {
 			// Build WHERE clauses — every condition present is ANDed.
 			$name_clause = '';
 			if ( $search_name_term ) {
-				$name_clause = $this->build_name_search_clause( $wpdb, $search_name_term, $search_name_mode );
+				$name_clause = in_array( $search_name_operator, self::TITLE_SEARCH_OPERATORS, true )
+					? $this->build_name_search_clause( $wpdb, $search_name_term, $search_name_mode, $search_name_operator )
+					: self::extension_title_clause( $search_name_term, $search_name_operator, $filters );
 			}
 
 			$sku_clause = '';
@@ -4100,6 +4644,27 @@ class Product_Service {
 					}
 				}
 				return $where;
+			};
+		}
+
+		// Catalog Health check (#367): one predicate from Health_Check_Registry, the
+		// product's own problem OR a published variation's. An unknown id throws
+		// (a 400 on every filter route), never widens to the catalogue.
+		$health_where_callback = null;
+		$health_clauses        = [];
+		if ( isset( $filters['health_check'] ) && '' !== (string) $filters['health_check'] ) {
+			$health_clauses[] = self::health_check_clause( (string) $filters['health_check'] );
+		}
+		// A check's population (#368): the scan's denominator, counted through this
+		// same query so it narrows exactly like the count (language, visibility).
+		// Service-internal: no REST route reads it.
+		if ( isset( $filters['health_population'] ) && in_array( $filters['health_population'], Health_Check_Registry::POPULATIONS, true ) ) {
+			global $wpdb;
+			$health_clauses[] = '( ' . Health_Core_Checks::population_predicate( (string) $filters['health_population'], $wpdb ) . ' )';
+		}
+		if ( ! empty( $health_clauses ) ) {
+			$health_where_callback = static function ( string $where ) use ( $health_clauses ): string {
+				return $where . ' AND ' . implode( ' AND ', $health_clauses ) . ' ';
 			};
 		}
 
@@ -4594,6 +5159,7 @@ class Product_Service {
 			[ 'posts_where', $description_where_callback ],
 			[ 'posts_where', $short_desc_where_callback ],
 			[ 'posts_where', $id_where_callback ],
+			[ 'posts_where', $health_where_callback ],
 			[ 'posts_clauses', $sort_clauses_callback ],
 		] as [ $hook, $callback ] ) {
 			if ( $callback ) {
@@ -4622,11 +5188,30 @@ class Product_Service {
 			add_filter( $hook, $callback, 10, 2 );
 		}
 
+		// Count mode (#367): take this invocation's final SQL and stop WP_Query from
+		// running it. Its own closure, because scoped_to() hands a callback only the
+		// clause; posts_pre_query runs after WP_Query has built $request.
+		$captured_request = null;
+		$count_capture    = null;
+		if ( self::QUERY_MODE_COUNT === $mode ) {
+			$count_capture = static function ( $posts, \WP_Query $query ) use ( $token, &$captured_request ) {
+				if ( $query->get( self::PRODUCTS_QUERY_VAR ) !== $token ) {
+					return $posts;
+				}
+				$captured_request = (string) $query->request;
+				return [];
+			};
+			add_filter( 'posts_pre_query', $count_capture, PHP_INT_MAX, 2 );
+		}
+
 		try {
 			++self::$products_query_depth;
 			$results = wc_get_products( $args );
 		} finally {
 			--self::$products_query_depth;
+			if ( null !== $count_capture ) {
+				remove_filter( 'posts_pre_query', $count_capture, PHP_INT_MAX );
+			}
 			remove_filter( 'woocommerce_product_data_store_cpt_get_products_query', $products_marker_callback, 10 );
 			if ( $has_scoped_callbacks ) {
 				remove_filter( 'posts_where', $token_sentinel, 10 );
@@ -4653,6 +5238,17 @@ class Product_Service {
 			);
 		}
 
+		if ( self::QUERY_MODE_COUNT === $mode ) {
+			// No captured SQL means the query never reached WP_Query as ours: the
+			// caller reads that as a failure, never as zero.
+			return [
+				'products'    => [],
+				'total'       => 0,
+				'total_pages' => 1,
+				'request'     => $captured_request,
+			];
+		}
+
 		if ( self::QUERY_MODE_PAGE !== $mode ) {
 			// wc_get_products returns a plain array of IDs in the ids modes (paginate=false, return=ids).
 			return [
@@ -4670,8 +5266,19 @@ class Product_Service {
 	}
 
 	/**
-	 * Build the post_title search WHERE clause for the given match mode.
+	 * Build the post_title search WHERE clause for the given operator and match mode.
 	 *
+	 * Operators (#352):
+	 * - 'contains' (default): the word modes below.
+	 * - 'not_contains': the exact complement of 'contains' under the same word
+	 *   mode (`post_title` is NOT NULL, so NOT needs no COALESCE). With 'all',
+	 *   a title missing any one word passes; with 'any', a title containing no
+	 *   word passes. Legacy WCABE negated the same way.
+	 * - 'is_exactly': `post_title = term`, collation-bound (case-insensitive
+	 *   under *_ci), like the SKU filter's is_exactly.
+	 * - 'starts_with' / 'ends_with': the whole term anchored at one end.
+	 *
+	 * Word modes ('contains' / 'not_contains' only):
 	 * - 'all' (default): every whitespace-separated word must appear (joined with AND).
 	 * - 'any': at least one word must appear (joined with OR).
 	 * - 'phrase' or a single-word term: the whole term as one LIKE
@@ -4681,12 +5288,24 @@ class Product_Service {
 	 * number of LIKE clauses. The fragment is parenthesized so the caller can
 	 * safely AND it with the SKU clause.
 	 *
-	 * @param \wpdb  $wpdb WordPress database handle.
-	 * @param string $term Sanitized search term.
-	 * @param string $mode One of 'phrase', 'all', 'any'.
+	 * @param \wpdb  $wpdb     WordPress database handle.
+	 * @param string $term     Sanitized search term.
+	 * @param string $mode     One of 'phrase', 'all', 'any'.
+	 * @param string $operator One of self::TITLE_SEARCH_OPERATORS.
 	 * @return string Prepared SQL fragment (already wrapped in parentheses).
 	 */
-	private function build_name_search_clause( \wpdb $wpdb, string $term, string $mode ): string {
+	private function build_name_search_clause( \wpdb $wpdb, string $term, string $mode, string $operator = 'contains' ): string {
+		switch ( $operator ) {
+			case 'is_exactly':
+				return $wpdb->prepare( "( {$wpdb->posts}.post_title = %s )", $term );
+			case 'starts_with':
+				return $wpdb->prepare( "( {$wpdb->posts}.post_title LIKE %s )", $wpdb->esc_like( $term ) . '%' );
+			case 'ends_with':
+				return $wpdb->prepare( "( {$wpdb->posts}.post_title LIKE %s )", '%' . $wpdb->esc_like( $term ) );
+			case 'not_contains':
+				return '( NOT ' . $this->build_name_search_clause( $wpdb, $term, $mode ) . ' )';
+		}
+
 		$words = [];
 		if ( 'phrase' !== $mode ) {
 			$split = preg_split( '/\s+/', trim( $term ), -1, PREG_SPLIT_NO_EMPTY );
@@ -4715,6 +5334,30 @@ class Product_Service {
 		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- $sql is a fixed chain of `%s` placeholders (one per word), each expanded by prepare() via the spread of $values below.
 		return $wpdb->prepare( $sql, ...$values );
 		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+	}
+
+	/**
+	 * The post_title WHERE clause of an extension Title-search operator (#352):
+	 * the products its `matching_ids` returns. A WP_Error stops the query
+	 * (Filter_Match_Exception, a 400 at the REST routes); any other non-array
+	 * return matches nothing, never everything — this clause bounds what an
+	 * export or a bulk job selects.
+	 *
+	 * @param string               $term     The term, sanitized by the operator.
+	 * @param string               $operator A registered extension operator.
+	 * @param array<string, mixed> $filters  The query's filters.
+	 * @return string SQL fragment (already wrapped in parentheses).
+	 * @throws Filter_Match_Exception When the extension reports an error.
+	 */
+	private static function extension_title_clause( string $term, string $operator, array $filters ): string {
+		global $wpdb;
+
+		$extension = self::title_search_extensions()[ $operator ] ?? null;
+		$ids       = null === $extension ? null : call_user_func( $extension['matching_ids'], $term, $filters );
+		if ( is_wp_error( $ids ) ) {
+			throw new Filter_Match_Exception( $ids->get_error_message() ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- an extension's WP_Error text, sent as a REST error message (JSON) and shown as React text, never HTML; escaping would show entities to the reader.
+		}
+		return '( ' . self::sql_id_in( "{$wpdb->posts}.ID", is_array( $ids ) ? $ids : [] ) . ' )';
 	}
 
 	/**
@@ -5147,13 +5790,14 @@ class Product_Service {
 	/**
 	 * SQL EXISTS expression: the current wp_posts row carries one of the given
 	 * product_type term slugs. Shared shape behind sql_is_variable_product() and
-	 * sql_is_external_product().
+	 * sql_is_external_product(). Public for the Catalog Health predicates (#367),
+	 * which run on the same outer row.
 	 *
 	 * @param \wpdb    $wpdb
 	 * @param string[] $slugs Term slugs (escaped here).
 	 * @return string
 	 */
-	private static function sql_has_product_type( \wpdb $wpdb, array $slugs ): string {
+	public static function sql_has_product_type( \wpdb $wpdb, array $slugs ): string {
 		$slugs_in = self::sql_quoted_list( $slugs );
 
 		return "EXISTS ( SELECT 1 FROM {$wpdb->term_relationships} tr"
@@ -5474,20 +6118,30 @@ class Product_Service {
 	 * query()'s return value is the ONLY failure signal to trust:
 	 * it is false on every failure path (SQL error, emptied by the `query` filter,
 	 * connection not ready), and wpdb returns false BEFORE flush() when the filter
-	 * empties the SQL, leaving last_error '' and last_result stale — so neither of
-	 * those, nor get_col(), may be read instead. Error printing is suppressed for
+	 * empties the SQL, leaving last_error and last_result as the previous
+	 * statement left them — so neither of those, nor get_col(), may be read
+	 * instead. last_error is cleared before the call, so after a failure it holds
+	 * this statement's message or ''. Error printing is suppressed for
 	 * the call and restored on every exit path, including a `query` filter that
 	 * throws (the exception still propagates). A failure is logged under WP_DEBUG;
 	 * the caller takes the fallback $on_error describes.
 	 *
-	 * @param string $sql      Complete SQL: $wpdb->prepare() output, or built from
-	 *                         int-cast ids and this class's own fragments — see each
-	 *                         call site's note.
-	 * @param string $on_error What failed and the fallback the caller takes.
+	 * @param string    $sql       Complete SQL: $wpdb->prepare() output, or built from
+	 *                             int-cast ids and this class's own fragments — see
+	 *                             each call site's note.
+	 * @param string    $on_error  What failed and the fallback the caller takes.
+	 * @param bool|null $timed_out Set to whether the statement failed on its time
+	 *                             limit (is_statement_timeout_error() of this
+	 *                             statement's message): count_products() tells a
+	 *                             timeout from any other failure with it (#367, #378).
 	 * @return object[]|null
 	 */
-	public static function run_chunk_query( string $sql, string $on_error ): ?array {
+	public static function run_chunk_query( string $sql, string $on_error, ?bool &$timed_out = null ): ?array {
 		global $wpdb;
+		$timed_out = false;
+		// A filter that empties the SQL returns before wpdb clears the last error:
+		// start clean, so a previous statement's timeout cannot be read as this one's.
+		$wpdb->last_error = '';
 
 		$was_suppressed = $wpdb->suppress_errors( true );
 		try {
@@ -5498,6 +6152,7 @@ class Product_Service {
 		}
 
 		if ( false === $result ) {
+			$timed_out = self::is_statement_timeout_error( (string) $wpdb->last_error );
 			if ( defined( 'WP_DEBUG' ) && WP_DEBUG && function_exists( 'wc_get_logger' ) ) {
 				wc_get_logger()->warning( 'WCABE G2: ' . $on_error . ' ' . $wpdb->last_error, [ 'source' => 'wcabe-g2' ] );
 			}
@@ -7846,7 +8501,17 @@ class Product_Service {
 	 * @return bool
 	 */
 	private function has_variation_meta_filters( array $filters ): bool {
-		if ( ! empty( $filters['price_min'] ) || ! empty( $filters['price_max'] ) ) {
+		// A health check gates variations by its child predicate (#367). Its exact
+		// count (#376) asks this without the key; with it, the figure is the raw
+		// upper bound get_variation_count() falls back to.
+		if ( isset( $filters['health_check'] ) && '' !== (string) $filters['health_check'] ) {
+			return true;
+		}
+		// Not empty(): a bound of '0' is a bound (#366), as in the main query.
+		if (
+			( isset( $filters['price_min'] ) && '' !== $filters['price_min'] )
+			|| ( isset( $filters['price_max'] ) && '' !== $filters['price_max'] )
+		) {
 			return true;
 		}
 		if ( ! empty( $filters['stock_status'] ) ) {
@@ -8060,12 +8725,19 @@ class Product_Service {
 	private function variation_matches_filters( \WC_Product $variation, array $filters, array $attribute_slugs ): bool {
 		// Price range. 'edit' context: the price WooCommerce derives from the stored
 		// regular / sale price, not a currency-converted view price (#301).
-		if ( ! empty( $filters['price_min'] ) || ! empty( $filters['price_max'] ) ) {
+		// A bound of '0' is a bound (#366): not empty(), which reads '0' as unset and
+		// let every variation of a parent surfaced by the main query's `_price`
+		// BETWEEN through. An unpriced variation reads as 0 here (the main query
+		// casts an empty `_price` to 0 the same way for simple products; a variable
+		// parent surfaces only through its priced variations' `_price` rows).
+		$has_price_min = isset( $filters['price_min'] ) && '' !== $filters['price_min'];
+		$has_price_max = isset( $filters['price_max'] ) && '' !== $filters['price_max'];
+		if ( $has_price_min || $has_price_max ) {
 			$price = (float) $variation->get_price( 'edit' );
-			if ( ! empty( $filters['price_min'] ) && $price < (float) wc_format_decimal( $filters['price_min'] ) ) {
+			if ( $has_price_min && $price < (float) wc_format_decimal( $filters['price_min'] ) ) {
 				return false;
 			}
-			if ( ! empty( $filters['price_max'] ) && $price > (float) wc_format_decimal( $filters['price_max'] ) ) {
+			if ( $has_price_max && $price > (float) wc_format_decimal( $filters['price_max'] ) ) {
 				return false;
 			}
 		}

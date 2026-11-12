@@ -4,11 +4,11 @@ Tags: bulk edit, product editor, product bulk edit, woocommerce products, invent
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 8.0
-Stable tag: 1.5.0
+Stable tag: 1.6.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Bulk edit WooCommerce products in a fast Excel-like grid. Edit prices, stock, SKUs, images, categories, tags, and variations inline.
+Bulk edit WooCommerce prices, stock, SKUs and variations in a fast Excel-like grid. Catalog Health finds missing prices, images and SKUs.
 
 == Description ==
 
@@ -45,6 +45,25 @@ No rebuilding of your catalog on a third-party server. No syncing. Less waiting.
 * **Fast loading** — virtualized rendering handles thousands of products without the browser choking, with a configurable page size
 * **Plays well with others** — products from third-party type plugins (such as YITH bundles or subscriptions) appear in the grid with their common fields editable, and an optional setting re-fires WordPress save hooks so sync and cache plugins stay in step
 
+= Catalog Health =
+
+Catalog Health (WooCommerce → Catalog Health, or the button in the toolbar) checks your catalog for the problems that quietly cost sales:
+
+* **Prices** — missing regular price, a price of zero, a sale price not below the regular price, a sale that ended but the price was not reverted
+* **Stock** — negative stock, stock managed but the quantity left empty
+* **Product data** — missing SKU, duplicate SKU, no weight, no product image, only in the default category, empty description or short description
+* **Variable products** — variable products without published variations
+
+Each check shows how many products have the problem, and together they give your catalog a score from 0 to 100. Checks that do not fit your store can be muted.
+
+* **Show products** opens the grid filtered to exactly the affected products. A chip above the grid names the check; close it and your previous filters come back.
+* **Fix in bulk** opens Bulk Edit with a suggested fix (for example "Clear the sale price" or "Set a weight") for only the products that have the problem. You see a preview of every change before anything is saved, and the check is counted again afterwards.
+* A **Dashboard widget** shows your score, the three problems that matter most and when the catalog was last checked.
+
+Catalog Health only reads your catalog. It never changes a product on its own.
+
+With Pro, Catalog Health adds **Feed readiness** checks for shopping feeds (missing GTIN, missing brand, long titles, small main images, variations with an "Any" attribute) with their own Feed readiness score, a check for images without alt text, a **weekly summary email** with your score and what changed, and **watched views** that count the products in your saved views.
+
 = Built on proper WooCommerce APIs =
 
 All edits go through WooCommerce's own CRUD layer — the same code paths the core admin uses. That means hooks fire correctly, caches are invalidated, and no database is touched directly except where documented and safe. Your other plugins (tax, shipping, reviews, SEO) continue to work normally.
@@ -55,7 +74,7 @@ Variable products and their variations are treated as related rows in the grid, 
 
 = Pro version =
 
-If you need more — paste from Excel/Google Sheets, Edit all selected (one cell edit applied to every selected product), saved Bulk Edit presets, Operation History with restore (bulk edits on all matching products included, with before / after previews), regex find-and-replace, price rounding, custom and ACF meta field editing, custom taxonomies, bulk variation creation, variation attribute editing, WPML support, fine-grained selection tools for the current grid page, and more — there is a paid Pro version available at [wpmelon.com](https://wpmelon.com/bulk-edit/).
+If you need more — paste from Excel/Google Sheets, Edit all selected (one cell edit applied to every selected product), saved Bulk Edit presets, Operation History with restore (bulk edits on all matching products included, with before / after previews), regex find-and-replace, price rounding, custom and ACF meta field editing, custom taxonomies, bulk variation creation, variation attribute editing, WPML support, Catalog Health feed readiness checks, a weekly Catalog Health email and watched views, fine-grained selection tools for the current grid page, and more — there is a paid Pro version available at [wpmelon.com](https://wpmelon.com/bulk-edit/).
 
 The free version is genuinely useful on its own. Pro is for stores that need more advanced bulk-editing workflows or fields the free version doesn’t touch.
 
@@ -101,9 +120,13 @@ The grid is virtualized, so it renders only the rows currently visible. In pract
 
 Edits are staged as pending changes in the grid before you save, so you can undo them or discard them entirely while they're unsaved. Once saved, the free version can't undo them — keep a backup, as you would with any bulk operation. The Pro version adds Operation History, which records each save so you can review and restore previous field values (see below).
 
+= Does Catalog Health change my products? =
+
+No. Catalog Health only reads and counts. Every fix is a bulk edit: you see a preview of the changes and confirm them before anything is saved, and only the products that have the problem are changed.
+
 = Is there a Pro version? =
 
-Yes. Pro adds paste from Excel/Google Sheets, Operation History with restore, regex find-and-replace, price rounding, custom and ACF meta field editing, custom taxonomies, bulk variation creation, variation attribute editing, WPML support, fine-grained selection tools for the current grid page, and more. It's available at [wpmelon.com](https://wpmelon.com/bulk-edit/). The free version is a complete, standalone tool — Pro extends it, it doesn't gate it.
+Yes. Pro adds paste from Excel/Google Sheets, Operation History with restore, regex find-and-replace, price rounding, custom and ACF meta field editing, custom taxonomies, bulk variation creation, variation attribute editing, WPML support, Catalog Health feed readiness checks, a weekly Catalog Health email and watched views, fine-grained selection tools for the current grid page, and more. It's available at [wpmelon.com](https://wpmelon.com/bulk-edit/). The free version is a complete, standalone tool — Pro extends it, it doesn't gate it.
 
 = What does Operation History store? (Pro) =
 
@@ -133,8 +156,22 @@ Nothing. No data is lost, no cleanup is needed. The plugin only reads and writes
 4. Column management — show, hide, reorder, and pin columns per user.
 5. Dark mode enabled.
 6. Bulk edit — decrease prices by a percentage across a multi-product selection, previewed in the grid before saving.
+7. Catalog Health — a catalog score, each check with its count, Show products and Fix in bulk.
 
 == Changelog ==
+
+= 1.6.0 =
+* Added Catalog Health (WooCommerce → Catalog Health, or the toolbar): it checks your catalog for common problems (missing prices, negative stock, missing images, SKUs or weights, duplicate SKUs, sales that ended without the price going back, and more), gives it a score from 0 to 100, and shows the affected products in the grid with one click. Checks that do not fit your store can be muted.
+* "Fix in bulk" on a Catalog Health check opens Bulk Edit with a suggested fix for the products that have the problem. Only those rows change, the preview shows what will change before you apply it, and the check is counted again afterwards.
+* A Catalog Health widget on the WordPress Dashboard shows your score, the three problems that matter most and when the catalog was last checked.
+* The Title filter has a match dropdown like the SKU filter: Contains, Is exactly, Does not contain, Starts with and Ends with.
+* The Export dialog reopens as you last used it, with a Reset link back to the grid's columns.
+* Keyboard shortcuts for the main tools: Alt+F shows or hides Filters and Alt+B shows or hides Bulk Edit (⌥F and ⌥B on Mac).
+* Permanently deleting products shows live progress and can be cancelled partway, the confirm word DELETE works in any case, and deleting more than 500 products at once no longer fails.
+* Added a "Check our other plugins" page, linked from the Settings menu in the toolbar.
+* Fixed the grid shrinking to a sliver on short screens with the Filters and Bulk Edit panels open: the page now scrolls instead.
+* Fixed cell popups and menus staying detached from their cell when the page scrolls, and keyboard shortcuts acting behind an open menu, cell popup or dialog.
+* Fixed a price filter with 0 as its minimum or maximum showing every variation of a matching variable product.
 
 = 1.5.0 =
 * Bulk Edit can now edit every product that matches your filters, across all pages: Preview changes shows what will change and what is skipped and why before anything is saved. The save runs in the background, skips products that changed after the preview, and can be resumed for 7 days if it stops.
@@ -256,6 +293,9 @@ Nothing. No data is lost, no cleanup is needed. The plugin only reads and writes
 * Initial release.
 
 == Upgrade Notice ==
+
+= 1.6.0 =
+Catalog Health: a catalog score, 14 checks with Show products and Fix in bulk (previewed before saving), and a Dashboard widget. Title filter match modes, Alt+F / Alt+B shortcuts, and fixes.
 
 = 1.5.0 =
 Bulk Edit on every product matching your filters with a preview, GTIN filter, Purchase Note column, Help menu, Stock Status lock where WooCommerce sets it, Plain permalinks fix, and many fixes.

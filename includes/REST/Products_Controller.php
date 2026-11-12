@@ -11,7 +11,9 @@ use WCABE_G2\Helpers\Html_Loss_Detector;
 use WCABE_G2\Helpers\Page_Size_Helper;
 use WCABE_G2\Helpers\Permission_Helper;
 use WCABE_G2\Helpers\Product_Helper;
+use WCABE_G2\Services\Filter_Match_Exception;
 use WCABE_G2\Services\Filter_Service;
+use WCABE_G2\Services\Health_Check_Registry;
 use WCABE_G2\Services\Product_Service;
 use WCABE_G2\Services\View_Service;
 
@@ -296,7 +298,7 @@ class Products_Controller extends \WP_REST_Controller {
 		try {
 			$data = $service->get_products( $page, $per_page, $include_variations, $filters, $orderby, $order );
 		} catch ( \RuntimeException $e ) {
-			return self::query_scope_lost_error( $e );
+			return self::query_error( $e );
 		}
 
 		$response = rest_ensure_response( $data );
@@ -325,13 +327,29 @@ class Products_Controller extends \WP_REST_Controller {
 		try {
 			$count = $service->get_variation_count( self::build_filters( $request ) );
 		} catch ( \RuntimeException $e ) {
-			return self::query_scope_lost_error( $e );
+			return self::query_error( $e );
 		}
 
 		return rest_ensure_response( [
 			'variation_count' => null === $count ? null : $count['variation_count'],
 			'is_approximate'  => null === $count ? false : $count['is_approximate'],
 		] );
+	}
+
+	/**
+	 * The error for an exception the products query lets through: an extension
+	 * filter that could not decide what matches (Filter_Match_Exception, #352) is
+	 * a 400 carrying its message; anything else is a lost query scope. Shared
+	 * with the bulk-job create route; the export route handles both itself.
+	 *
+	 * @param \RuntimeException $e
+	 * @return \WP_Error
+	 */
+	public static function query_error( \RuntimeException $e ): \WP_Error {
+		if ( $e instanceof Filter_Match_Exception ) {
+			return new \WP_Error( 'wcabe_g2_filter_match_failed', $e->getMessage(), [ 'status' => 400 ] );
+		}
+		return self::query_scope_lost_error( $e );
 	}
 
 	/**
@@ -369,9 +387,15 @@ class Products_Controller extends \WP_REST_Controller {
 	public static function build_filters( \WP_REST_Request $request ): array {
 		$filters = [];
 
+		// Title (#352): the term is sanitized the way its operator keeps it, and
+		// the operator travels only with a term ('contains' is the absent default).
 		$search_name = $request->get_param( 'search_name' );
 		if ( ! empty( $search_name ) ) {
-			$filters['search_name'] = sanitize_text_field( $search_name );
+			$search_name_operator   = Product_Service::normalize_title_operator( $request->get_param( 'search_name_operator' ) );
+			$filters['search_name'] = Product_Service::sanitize_title_term( $search_name, $search_name_operator );
+			if ( '' !== $filters['search_name'] && 'contains' !== $search_name_operator ) {
+				$filters['search_name_operator'] = $search_name_operator;
+			}
 		}
 		$search_name_mode = $request->get_param( 'search_name_mode' );
 		if ( in_array( $search_name_mode, Product_Service::TITLE_SEARCH_MODES, true ) ) {
@@ -395,6 +419,11 @@ class Products_Controller extends \WP_REST_Controller {
 			if ( in_array( $search_gtin_mode, Product_Service::GTIN_SEARCH_MODES, true ) ) {
 				$filters['search_gtin_mode'] = $search_gtin_mode;
 			}
+		}
+		// Catalog Health check (#367): validated against the registry by the arg.
+		$health_check = sanitize_key( (string) $request->get_param( 'health_check' ) );
+		if ( '' !== $health_check ) {
+			$filters['health_check'] = $health_check;
 		}
 		$search_description = $request->get_param( 'search_description' );
 		if ( ! empty( $search_description ) ) {
@@ -775,6 +804,78 @@ class Products_Controller extends \WP_REST_Controller {
 	}
 
 	/**
+	 * Arg definition of `search_name`, shared by the products and export routes
+	 * (#352). The term is NOT sanitized here: build_filters() sanitizes it the way
+	 * its operator keeps it (Product_Service::sanitize_title_term()), because
+	 * sanitize_text_field() would mangle an extension operator's pattern
+	 * (`(?<=…)`, `%25`) before anything reads it. The validator runs the
+	 * extension operator's own check, so a bad pattern is a 400 on every route
+	 * that takes the filter args.
+	 *
+	 * @return array
+	 */
+	public static function search_name_arg(): array {
+		return [
+			'description'       => __( 'Search by product name, matched under search_name_operator.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			'type'              => 'string',
+			'validate_callback' => [ self::class, 'validate_search_name' ],
+			'sanitize_callback' => static function ( $value ) {
+				return is_scalar( $value ) ? (string) $value : '';
+			},
+		];
+	}
+
+	/**
+	 * Validate `search_name` against its operator (#352). Core runs validate
+	 * callbacks before sanitize callbacks, so the operator is read raw here and
+	 * normalized like build_filters() reads it. Free's operators accept any
+	 * string; an extension operator's `validate` decides, and its WP_Error
+	 * becomes core's `rest_invalid_param` 400 with the message under
+	 * `params.search_name`.
+	 *
+	 * @param mixed            $value   The raw term.
+	 * @param \WP_REST_Request $request The request.
+	 * @param string           $param   The param name.
+	 * @return true|\WP_Error
+	 */
+	public static function validate_search_name( $value, \WP_REST_Request $request, string $param ) {
+		$valid = rest_validate_request_arg( $value, $request, $param );
+		if ( true !== $valid || ! is_string( $value ) || '' === $value ) {
+			return $valid;
+		}
+
+		// Read the operator as its own arg sanitizes it (sanitize_text_field()), so
+		// the validator and build_filters() always resolve the same operator.
+		$raw_operator = $request->get_param( 'search_name_operator' );
+		$operator     = Product_Service::normalize_title_operator( is_scalar( $raw_operator ) ? sanitize_text_field( (string) $raw_operator ) : '' );
+		$extension    = in_array( $operator, Product_Service::TITLE_SEARCH_OPERATORS, true )
+			? null
+			: ( Product_Service::title_search_extensions()[ $operator ] ?? null );
+		if ( null === $extension || ! isset( $extension['validate'] ) ) {
+			return true;
+		}
+
+		$result = call_user_func( $extension['validate'], Product_Service::sanitize_title_term( $value, $operator ) );
+		return is_wp_error( $result ) ? $result : true;
+	}
+
+	/**
+	 * Arg definition of `search_name_operator` (#352), shared by the products and
+	 * export routes. No `enum` (an extension registers its own operators) and no
+	 * `default`: build_filters() reads it only next to a present `search_name`,
+	 * and a missing or unknown operator reads as 'contains'.
+	 *
+	 * @return array
+	 */
+	public static function search_name_operator_arg(): array {
+		return [
+			'description'       => __( 'Title match operator: contains (the default), is_exactly, not_contains, starts_with, ends_with, or one an extension registers. search_name_mode applies to contains and not_contains.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			'type'              => 'string',
+			'sanitize_callback' => 'sanitize_text_field',
+		];
+	}
+
+	/**
 	 * Arg definition of `search_gtin` (#270), shared by the products and export
 	 * routes so the two cannot drift.
 	 *
@@ -786,6 +887,32 @@ class Products_Controller extends \WP_REST_Controller {
 			'description'       => sprintf( __( 'Search by GTIN, UPC, EAN, or ISBN. Comma-separate multiple values to match any of them under the selected mode (capped at %d values); spaces are ignored.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), Product_Service::SKU_SEARCH_MAX_TOKENS ),
 			'type'              => 'string',
 			'sanitize_callback' => 'sanitize_text_field',
+		];
+	}
+
+	/**
+	 * Arg definition of `health_check` (#367), shared by the products and export
+	 * routes (and, through get_filter_params(), the variation-count and bulk-job
+	 * create routes). Unlike the GTIN mode, an unknown id is a 400: it must never
+	 * read as "no filter", which would widen an export or a bulk job to the whole
+	 * catalogue. The validator runs on the raw value, before the sanitizer.
+	 *
+	 * @return array
+	 */
+	public static function health_check_arg(): array {
+		return [
+			'description'       => __( 'Catalog Health check id: only the products that have this problem.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			'type'              => 'string',
+			'validate_callback' => static function ( $value ) {
+				if ( null === $value || '' === $value ) {
+					return true;
+				}
+				if ( is_string( $value ) && null !== Health_Check_Registry::get( $value ) ) {
+					return true;
+				}
+				return new \WP_Error( 'rest_invalid_param', __( 'Unknown Catalog Health check.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), [ 'status' => 400 ] );
+			},
+			'sanitize_callback' => 'sanitize_key',
 		];
 	}
 
@@ -954,11 +1081,9 @@ class Products_Controller extends \WP_REST_Controller {
 			// Shared with the variations and export routes — see sort_dir_arg().
 			self::SORT_DIR_PARAM => self::sort_dir_arg(),
 			'order'              => self::legacy_order_arg(),
-			'search_name' => [
-				'description'       => __( 'Search by product name.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-				'type'              => 'string',
-				'sanitize_callback' => 'sanitize_text_field',
-			],
+			// Shared with the export route (#352).
+			'search_name'          => self::search_name_arg(),
+			'search_name_operator' => self::search_name_operator_arg(),
 			'search_name_mode' => [
 				'description'       => __( 'Title match mode: all (every word, default), any (any word), or phrase (exact phrase).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'              => 'string',
@@ -982,6 +1107,8 @@ class Products_Controller extends \WP_REST_Controller {
 			// Shared with the export route (#270).
 			'search_gtin' => self::search_gtin_arg(),
 			'search_gtin_mode' => self::search_gtin_mode_arg(),
+			// Shared with the export route (#367).
+			'health_check' => self::health_check_arg(),
 			'search_description' => [
 				'description'       => __( 'Search by product description.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'              => 'string',

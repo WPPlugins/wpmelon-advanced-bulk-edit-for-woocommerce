@@ -38,6 +38,9 @@ foreach ( $wcabe_g2_site_ids as $wcabe_g2_site_id ) {
 	delete_option( 'wcabe_g2_db_version' );                         // Bulk_Job_Schema::OPTION_KEY.
 	// Pending apply ticks (cron is a per-site option); every job's, whatever its uuid.
 	wp_unschedule_hook( 'wcabe_g2_bulk_job_tick' );                 // Bulk_Job_Service::TICK_HOOK.
+	// Catalog Health: the last scan and the muted checks (#368).
+	delete_option( 'wcabe_g2_health_scan' );                        // Health_Scan_Service::OPTION_SCAN.
+	delete_option( 'wcabe_g2_health_muted' );                       // Health_Scan_Service::OPTION_MUTED.
 	if ( is_multisite() ) {
 		restore_current_blog();
 	}

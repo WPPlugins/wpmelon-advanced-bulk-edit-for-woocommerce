@@ -11,6 +11,12 @@ defined( 'ABSPATH' ) || exit;
 
 class Admin {
 
+	/** The plugin's admin screens: Bulk Edit and Catalog Health (#369). */
+	public const SCREEN_IDS = [ 'woocommerce_page_wcabe-g2', 'woocommerce_page_wcabe-g2-health' ];
+
+	/** The Catalog Health page's slug. */
+	public const HEALTH_PAGE = 'wcabe-g2-health';
+
 	public function register_menu(): void {
 		add_submenu_page(
 			'woocommerce',
@@ -20,6 +26,30 @@ class Admin {
 			'wcabe-g2',
 			[ $this, 'render_page' ]
 		);
+		add_submenu_page(
+			'woocommerce',
+			__( 'Catalog Health', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			__( 'Catalog Health', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			'manage_woocommerce',
+			self::HEALTH_PAGE,
+			[ $this, 'render_health_page' ]
+		);
+	}
+
+	/**
+	 * Whether a screen is one of the plugin's own (Bulk Edit or Catalog Health):
+	 * the one test for notices and notice suppression that target them.
+	 */
+	public static function is_plugin_screen( ?\WP_Screen $screen ): bool {
+		return null !== $screen && in_array( $screen->id, self::SCREEN_IDS, true );
+	}
+
+	/**
+	 * Catalog Health (#369): the same app as Bulk Edit, opened on its health screen.
+	 */
+	public function render_health_page(): void {
+		$this->enqueue_assets( 'health' );
+		echo '<div id="wcabe-g2-root" class="wcabe-g2-wrap"></div>';
 	}
 
 	/**
@@ -56,22 +86,140 @@ class Admin {
 	}
 
 	public function render_page(): void {
-		// Settings tab — Pro license page (pure PHP, no React assets).
 		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- read-only routing check on a query string parameter; no form data is processed and no state is mutated based on this value.
-		if (
-			sanitize_text_field( wp_unslash( $_GET['tab'] ?? '' ) ) === 'settings'
-			&& defined( 'WCABE_G2_PRO' ) && WCABE_G2_PRO
-		) {
+		$tab = sanitize_text_field( wp_unslash( $_GET['tab'] ?? '' ) );
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+
+		// Other plugins tab (#346) — pure PHP, no React assets.
+		if ( 'plugins' === $tab ) {
+			$this->render_other_plugins_page();
+			return;
+		}
+
+		// Settings tab — Pro license page (pure PHP, no React assets).
+		if ( 'settings' === $tab && defined( 'WCABE_G2_PRO' ) && WCABE_G2_PRO ) {
 			do_action( 'wcabe_g2_render_settings_page' );
 			return;
 		}
-		// phpcs:enable WordPress.Security.NonceVerification.Recommended
 
 		$this->enqueue_assets();
 		echo '<div id="wcabe-g2-root" class="wcabe-g2-wrap"></div>';
 	}
 
-	private function enqueue_assets(): void {
+	/**
+	 * The "Check our other plugins" screen, in core's plugin-card markup. The
+	 * thickbox and plugin-install scripts are core's own, for its plugin-details
+	 * modal, and `plugin-install.js` binds to `.wrap`. Core scopes the card grid to
+	 * its Plugins screen, so the flex container sets it here.
+	 */
+	private function render_other_plugins_page(): void {
+		add_thickbox();
+		wp_enqueue_script( 'plugin-install' );
+		?>
+		<div class="wrap">
+			<h1><?php esc_html_e( 'Check our other plugins', 'wpmelon-advanced-bulk-edit-for-woocommerce' ); ?></h1>
+
+			<p>
+				<a href="<?php echo esc_url( admin_url( 'admin.php?page=wcabe-g2' ) ); ?>">
+					&larr; <?php esc_html_e( 'Back to Bulk Edit', 'wpmelon-advanced-bulk-edit-for-woocommerce' ); ?>
+				</a>
+			</p>
+
+			<div style="display:flex;flex-wrap:wrap;gap:16px;">
+				<?php
+				foreach ( Helpers\Other_Plugins::cards() as $card ) {
+					$this->render_other_plugin_card( $card );
+				}
+				?>
+			</div>
+		</div>
+		<?php
+	}
+
+	/**
+	 * @param array<string, string|null> $card An entry of Other_Plugins::cards().
+	 */
+	private function render_other_plugin_card( array $card ): void {
+		$new_tab_label = __( '(opens in a new tab)', 'wpmelon-advanced-bulk-edit-for-woocommerce' );
+		?>
+		<div class="plugin-card plugin-card-<?php echo esc_attr( $card['slug'] ); ?>">
+			<div class="plugin-card-top">
+				<div class="name column-name">
+					<h3>
+						<?php echo $this->other_plugin_link_open( $card ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in the method. ?>
+							<?php echo esc_html( $card['name'] ); ?>
+							<img src="<?php echo esc_url( $card['icon_url'] ); ?>" class="plugin-icon" alt="" />
+						</a>
+					</h3>
+				</div>
+				<div class="action-links">
+					<ul class="plugin-action-buttons">
+						<li>
+							<?php if ( Helpers\Other_Plugins::STATUS_ACTIVE === $card['status'] ) : ?>
+								<button type="button" class="button button-disabled" disabled="disabled">
+									<?php esc_html_e( 'Active', 'wpmelon-advanced-bulk-edit-for-woocommerce' ); ?>
+								</button>
+							<?php elseif ( Helpers\Other_Plugins::STATUS_INSTALLED === $card['status'] ) : ?>
+								<button type="button" class="button button-disabled" disabled="disabled">
+									<?php esc_html_e( 'Installed', 'wpmelon-advanced-bulk-edit-for-woocommerce' ); ?>
+								</button>
+							<?php else : ?>
+								<?php echo $this->other_plugin_link_open( $card, 'button button-primary' ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in the method. ?>
+									<?php
+									if ( null !== $card['details_url'] ) {
+										esc_html_e( 'Install', 'wpmelon-advanced-bulk-edit-for-woocommerce' );
+									} else {
+										esc_html_e( 'View on WordPress.org', 'wpmelon-advanced-bulk-edit-for-woocommerce' );
+									}
+									?>
+								</a>
+							<?php endif; ?>
+						</li>
+						<li>
+							<a href="<?php echo esc_url( $card['pro_link'] ); ?>" class="button" target="_blank" rel="noopener noreferrer">
+								<?php esc_html_e( 'Learn about Pro', 'wpmelon-advanced-bulk-edit-for-woocommerce' ); ?>
+								<span class="screen-reader-text"><?php echo esc_html( $new_tab_label ); ?></span>
+							</a>
+						</li>
+					</ul>
+				</div>
+				<div class="desc column-description">
+					<p><?php echo esc_html( $card['pitch'] ); ?></p>
+				</div>
+			</div>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Opens the card's link to the plugin's details: core's install modal, or the
+	 * WordPress.org listing for a user who can't use it.
+	 *
+	 * @param array<string, string|null> $card    An entry of Other_Plugins::cards().
+	 * @param string                     $classes Extra classes on the link.
+	 * @return string Escaped `<a>` opening tag.
+	 */
+	private function other_plugin_link_open( array $card, string $classes = '' ): string {
+		if ( null !== $card['details_url'] ) {
+			return sprintf(
+				'<a href="%1$s" class="%2$s" data-title="%3$s">',
+				esc_url( $card['details_url'] ),
+				esc_attr( trim( $classes . ' thickbox open-plugin-details-modal' ) ),
+				esc_attr( $card['name'] )
+			);
+		}
+
+		return sprintf(
+			'<a href="%1$s" class="%2$s" target="_blank" rel="noopener noreferrer">',
+			esc_url( $card['listing_url'] ),
+			esc_attr( $classes )
+		);
+	}
+
+	/**
+	 * @param string $initial_screen The screen the app opens on: 'grid' or 'health'.
+	 */
+	private function enqueue_assets( string $initial_screen = 'grid' ): void {
 		wp_enqueue_media();
 
 		// Read once: the config publishes them and the bulk-job field registry
@@ -147,6 +295,13 @@ class Admin {
 			'bulkJobs'          => self::bulk_jobs_config(),
 			// Prices and the Black Friday phase for the upgrade dialog (#341).
 			'upgradeOffer'      => Helpers\Upgrade_Offer::js_config( Helpers\Upgrade_Offer::current_phase() ),
+			// The Catalog Health checks the server knows (#367): the filter chip's
+			// labels, and what a stored health_check id is checked against on load.
+			'healthChecks'      => Services\Health_Check_Registry::public_list(),
+			// The screen to open on (#369), and the last scan's score for the toolbar
+			// badge, read from the stored scan: no count runs on page load.
+			'initialScreen'     => 'health' === $initial_screen ? 'health' : 'grid',
+			'healthSummary'     => Services\Health_Scan_Service::score(),
 		];
 
 		$config = apply_filters( 'wcabe_g2_js_config', $config );

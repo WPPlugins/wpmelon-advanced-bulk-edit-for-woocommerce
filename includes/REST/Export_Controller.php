@@ -10,6 +10,7 @@ namespace WCABE_G2\REST;
 use WCABE_G2\Helpers\Permission_Helper;
 use WCABE_G2\Helpers\Product_Helper;
 use WCABE_G2\Services\Export_Service;
+use WCABE_G2\Services\Filter_Match_Exception;
 use WCABE_G2\Services\Product_Service;
 use WCABE_G2\Services\View_Service;
 
@@ -59,11 +60,9 @@ class Export_Controller extends \WP_REST_Controller {
 						'default'           => false,
 						'sanitize_callback' => 'rest_sanitize_boolean',
 					],
-					'search_name'        => [
-						'description'       => __( 'Search by product name.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
-						'type'              => 'string',
-						'sanitize_callback' => 'sanitize_text_field',
-					],
+					// Shared with the products route (#352).
+					'search_name'          => Products_Controller::search_name_arg(),
+					'search_name_operator' => Products_Controller::search_name_operator_arg(),
 					'search_name_mode'   => [
 						'description'       => __( 'Title match mode: all (every word, default), any (any word), or phrase (exact phrase).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'type'              => 'string',
@@ -87,6 +86,8 @@ class Export_Controller extends \WP_REST_Controller {
 					// Shared with the products route (#270).
 					'search_gtin'        => Products_Controller::search_gtin_arg(),
 					'search_gtin_mode'   => Products_Controller::search_gtin_mode_arg(),
+					// Shared with the products route (#367).
+					'health_check'       => Products_Controller::health_check_arg(),
 					'search_description' => [
 						'description'       => __( 'Search by product description.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'type'              => 'string',
@@ -380,6 +381,10 @@ class Export_Controller extends \WP_REST_Controller {
 
 		try {
 			$stream = $this->build_csv_stream( $request );
+		} catch ( Filter_Match_Exception $e ) {
+			// An extension filter could not decide what matches (#352): its own
+			// message, as the grid shows it, rather than the generic failure below.
+			return Products_Controller::query_error( $e );
 		} catch ( \Throwable $e ) {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- no logging abstraction exists in this codebase (grepped); this is the standard PHP fallback so the underlying cause isn't lost once it's converted to a generic JSON message below.
 			error_log( sprintf( 'WCABE G2 export failed: %s', $e->getMessage() ) );
