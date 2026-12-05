@@ -7,6 +7,7 @@
 
 namespace WCABE_G2\REST;
 
+use WCABE_G2\Handlers\Page_Memory_Fatal_Handler;
 use WCABE_G2\Helpers\Html_Loss_Detector;
 use WCABE_G2\Helpers\Page_Size_Helper;
 use WCABE_G2\Helpers\Permission_Helper;
@@ -14,7 +15,10 @@ use WCABE_G2\Helpers\Product_Helper;
 use WCABE_G2\Services\Filter_Match_Exception;
 use WCABE_G2\Services\Filter_Service;
 use WCABE_G2\Services\Health_Check_Registry;
+use WCABE_G2\Services\Page_Too_Large_Exception;
 use WCABE_G2\Services\Product_Service;
+use WCABE_G2\Services\Query_Failed_Exception;
+use WCABE_G2\Services\Query_Timeout_Exception;
 use WCABE_G2\Services\View_Service;
 
 defined( 'ABSPATH' ) || exit;
@@ -27,6 +31,13 @@ class Products_Controller extends \WP_REST_Controller {
 	 * Maximum number of products per batch request.
 	 */
 	const BATCH_LIMIT = 100;
+
+	/**
+	 * Maximum number of just-created products the products route keeps on top of
+	 * the page (`pinned_ids`, #393). Mirrored by MAX_PINNED_PRODUCTS in
+	 * assets/src/utils/products-query.ts; extra ids are dropped, never a 400.
+	 */
+	const PINNED_LIMIT = 100;
 
 	/**
 	 * Request param carrying the server-sort direction. Deliberately not `order`:
@@ -63,7 +74,10 @@ class Products_Controller extends \WP_REST_Controller {
 				'methods'             => \WP_REST_Server::READABLE,
 				'callback'            => [ $this, 'get_items' ],
 				'permission_callback' => [ Permission_Helper::class, 'rest_permission_check' ],
-				'args'                => $collection_params,
+				// `pinned_ids` belongs to this route only: added here rather than in
+				// get_collection_params(), it stays out of get_filter_params() (the
+				// variation count, bulk-job create) and of the export route (#393).
+				'args'                => array_merge( $collection_params, [ 'pinned_ids' => self::pinned_ids_arg() ] ),
 			],
 		] );
 
@@ -95,11 +109,12 @@ class Products_Controller extends \WP_REST_Controller {
 						'validate_callback' => 'rest_validate_request_arg',
 					],
 					// Optional: which field's save to preview (#336). Omitted, the
-					// description rule applies, as before the field existed.
+					// description rule applies, as before the field existed. Not
+					// sanitize_key: an extension field's key keeps its case (#257).
 					'field' => [
 						'description'       => __( 'Field whose save to preview, e.g. purchase_note. Defaults to the description rule.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'type'              => 'string',
-						'sanitize_callback' => 'sanitize_key',
+						'sanitize_callback' => 'sanitize_text_field',
 						'validate_callback' => 'rest_validate_request_arg',
 					],
 				],
@@ -249,15 +264,17 @@ class Products_Controller extends \WP_REST_Controller {
 	/**
 	 * Preview what saving this HTML would store (#248), under the sanitiser of
 	 * the named field's save (#336: the purchase note is filtered for everyone).
+	 * An extension field (#257, Pro's ACF wysiwyg) is answered by its owner
+	 * through `wcabe_g2_sanitize_html_preview`.
 	 *
 	 * @param \WP_REST_Request $request
 	 * @return \WP_REST_Response `{ sanitized, losses: [{ type, tag, attribute, detail, message }] }`.
 	 */
 	public function sanitize_html( $request ): \WP_REST_Response {
-		$result = Product_Service::sanitize_html_for_field(
-			(string) $request->get_param( 'field' ),
-			(string) $request->get_param( 'value' )
-		);
+		$field  = (string) $request->get_param( 'field' );
+		$value  = (string) $request->get_param( 'value' );
+		$result = self::extension_html_preview( $value, $field )
+			?? Product_Service::sanitize_html_for_field( $field, $value );
 
 		$losses = [];
 		foreach ( $result['losses'] as $loss ) {
@@ -274,6 +291,72 @@ class Products_Controller extends \WP_REST_Controller {
 	}
 
 	/**
+	 * An extension's preview of its own HTML field's save (#257).
+	 *
+	 * `wcabe_g2_sanitize_html_preview( null, $value, $field )` returns the save's
+	 * own result for a field the extension owns — `{ value, losses }` in
+	 * Html_Loss_Detector's loss shape — or null to leave the field to Free's rule.
+	 * Deliberately here and not in Product_Service::sanitize_html_for_field(),
+	 * which the save also runs. A listener that throws or returns another shape
+	 * gets Free's rule, never a 500: the preview is advisory, the save still
+	 * reports what it removed.
+	 *
+	 * @param string $value Submitted HTML.
+	 * @param string $field Field key as sent.
+	 * @return array{value: string, losses: list<array{type: string, tag: string, attribute: string, detail: string}>}|null
+	 */
+	private static function extension_html_preview( string $value, string $field ): ?array {
+		try {
+			$result = apply_filters( 'wcabe_g2_sanitize_html_preview', null, $value, $field );
+		} catch ( \Throwable $e ) {
+			_doing_it_wrong(
+				__METHOD__,
+				esc_html( 'A wcabe_g2_sanitize_html_preview listener threw: ' . $e->getMessage() ),
+				'1.0.0'
+			);
+			return null;
+		}
+		if ( null === $result ) {
+			return null;
+		}
+		if ( ! self::is_html_preview_result( $result ) ) {
+			_doing_it_wrong(
+				__METHOD__,
+				esc_html( 'wcabe_g2_sanitize_html_preview must return null or { value: string, losses: list of losses }.' ),
+				'1.0.0'
+			);
+			return null;
+		}
+		return $result;
+	}
+
+	/**
+	 * Whether a filter return is `{ value: string, losses: list }` whose every
+	 * loss carries the string keys Html_Loss_Detector::describe() reads.
+	 *
+	 * @param mixed $result Filter return.
+	 */
+	private static function is_html_preview_result( $result ): bool {
+		if ( ! is_array( $result ) || ! is_string( $result['value'] ?? null ) || ! is_array( $result['losses'] ?? null ) ) {
+			return false;
+		}
+		if ( array_values( $result['losses'] ) !== $result['losses'] ) {
+			return false;
+		}
+		foreach ( $result['losses'] as $loss ) {
+			if ( ! is_array( $loss ) ) {
+				return false;
+			}
+			foreach ( [ 'type', 'tag', 'attribute', 'detail' ] as $key ) {
+				if ( ! is_string( $loss[ $key ] ?? null ) ) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	/**
 	 * @param \WP_REST_Request $request
 	 * @return \WP_REST_Response|\WP_Error
 	 */
@@ -286,7 +369,12 @@ class Products_Controller extends \WP_REST_Controller {
 		// dispatches that build a request without the registered schema.
 		$per_page = Page_Size_Helper::clamp( $request->get_param( 'per_page' ) );
 		$include_variations = (bool) $request->get_param( 'include_variations' );
-		$filters            = self::build_filters( $request );
+
+		// A memory fatal the page build's budget could not prevent (#390) still
+		// answers with the page-too-large error, not WordPress's generic one.
+		Page_Memory_Fatal_Handler::arm( self::page_too_large_message( $include_variations ) );
+
+		$filters = self::build_filters( $request );
 
 		// Server-side sort. Whitelisted by validate_orderby() against the service's
 		// sort-spec table (Product_Service::get_sortable_columns()) at request time;
@@ -294,9 +382,17 @@ class Products_Controller extends \WP_REST_Controller {
 		$orderby = (string) $request->get_param( 'orderby' );
 		$order   = self::resolve_sort_direction( $request );
 
+		// Normalised again for the same reason as per_page: an internal dispatch may
+		// skip the schema's sanitize_callback.
+		$pinned_ids = self::sanitize_pinned_ids( $request->get_param( 'pinned_ids' ) );
+
 		$service = new Product_Service();
 		try {
-			$data = $service->get_products( $page, $per_page, $include_variations, $filters, $orderby, $order );
+			$data = $service->get_products( $page, $per_page, $include_variations, $filters, $orderby, $order, $pinned_ids );
+		} catch ( Page_Too_Large_Exception $e ) {
+			// Before the RuntimeException catch: query_error() would report it as a
+			// lost query scope.
+			return self::page_too_large_error( $e, $include_variations );
 		} catch ( \RuntimeException $e ) {
 			return self::query_error( $e );
 		}
@@ -306,6 +402,41 @@ class Products_Controller extends \WP_REST_Controller {
 		$response->header( 'X-WP-TotalPages', (string) $data['total_pages'] );
 
 		return $response;
+	}
+
+	/**
+	 * The plain message of a page too large for the server's memory (#390): the
+	 * guard's error and the fatal backstop's.
+	 *
+	 * @param bool $include_variations Whether the page interleaves variations.
+	 * @return string
+	 */
+	public static function page_too_large_message( bool $include_variations ): string {
+		return $include_variations
+			? __( 'This page has too many rows for your server\'s memory. Lower Products per page, filter to fewer products or turn off Include Variations.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )
+			: __( 'This page has too many rows for your server\'s memory. Lower Products per page or filter to fewer products.', 'wpmelon-advanced-bulk-edit-for-woocommerce' );
+	}
+
+	/**
+	 * The error for a page build the memory budget stopped (#390). A 400, like
+	 * WordPress's own answer to a per_page above its limit: the request asks for
+	 * more than this server can build, and a 4xx body survives proxies that
+	 * replace 5xx pages. `fitted_products` is how many products were built before
+	 * the stop, so the client can suggest a page size that fits.
+	 *
+	 * @param Page_Too_Large_Exception $e
+	 * @param bool                     $include_variations
+	 * @return \WP_Error
+	 */
+	public static function page_too_large_error( Page_Too_Large_Exception $e, bool $include_variations ): \WP_Error {
+		return new \WP_Error(
+			Page_Memory_Fatal_Handler::ERROR_CODE,
+			self::page_too_large_message( $include_variations ),
+			[
+				'status'          => 400,
+				'fitted_products' => $e->get_fitted_products(),
+			]
+		);
 	}
 
 	/**
@@ -339,8 +470,11 @@ class Products_Controller extends \WP_REST_Controller {
 	/**
 	 * The error for an exception the products query lets through: an extension
 	 * filter that could not decide what matches (Filter_Match_Exception, #352) is
-	 * a 400 carrying its message; anything else is a lost query scope. Shared
-	 * with the bulk-job create route; the export route handles both itself.
+	 * a 400 carrying its message; a statement the server stopped at the time limit
+	 * (Query_Timeout_Exception, #400) is `wcabe_g2_query_timeout`, one that failed
+	 * otherwise (Query_Failed_Exception) `wcabe_g2_query_failed`; anything else is
+	 * a lost query scope. Shared with the variation count, the bulk-job create
+	 * route and the export route.
 	 *
 	 * @param \RuntimeException $e
 	 * @return \WP_Error
@@ -349,7 +483,74 @@ class Products_Controller extends \WP_REST_Controller {
 		if ( $e instanceof Filter_Match_Exception ) {
 			return new \WP_Error( 'wcabe_g2_filter_match_failed', $e->getMessage(), [ 'status' => 400 ] );
 		}
+		if ( $e instanceof Query_Timeout_Exception ) {
+			return self::query_timeout_error( $e );
+		}
+		if ( $e instanceof Query_Failed_Exception ) {
+			return new \WP_Error(
+				'wcabe_g2_query_failed',
+				__( 'The database could not run the product query. Please try again. If it keeps happening, ask your host to check the database server.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+				[
+					'status' => 500,
+					'detail' => $e->getMessage(),
+				]
+			);
+		}
 		return self::query_scope_lost_error( $e );
+	}
+
+	/**
+	 * The error for a products statement the database server stopped at the time
+	 * limit (#400). A 400, like the page-too-large error (#390): a 4xx body
+	 * survives proxies that replace 5xx pages, and the same request fails the same
+	 * way again, so the client does not retry it. `timeout_seconds` is the limit in
+	 * whole seconds (at least 1); `orderby` the sort column, null when unsorted.
+	 *
+	 * @param Query_Timeout_Exception $e
+	 * @return \WP_Error
+	 */
+	public static function query_timeout_error( Query_Timeout_Exception $e ): \WP_Error {
+		$seconds = max( 1, (int) ceil( $e->get_timeout_ms() / 1000 ) );
+		return new \WP_Error(
+			'wcabe_g2_query_timeout',
+			self::query_timeout_message( $seconds, '' !== $e->get_orderby() ),
+			[
+				'status'          => 400,
+				'timeout_seconds' => $seconds,
+				'orderby'         => '' === $e->get_orderby() ? null : $e->get_orderby(),
+			]
+		);
+	}
+
+	/**
+	 * The plain message of a products statement stopped at the time limit (#400).
+	 *
+	 * @param int  $seconds The limit, in whole seconds.
+	 * @param bool $sorted  Whether the query was sorted by a column.
+	 * @return string
+	 */
+	public static function query_timeout_message( int $seconds, bool $sorted ): string {
+		return $sorted
+			? sprintf(
+				/* translators: %d: a number of seconds. */
+				_n(
+					'Sorting the products took longer than %d second, so the database query was stopped. Sort by another column or filter to fewer products, then try again.',
+					'Sorting the products took longer than %d seconds, so the database query was stopped. Sort by another column or filter to fewer products, then try again.',
+					$seconds,
+					'wpmelon-advanced-bulk-edit-for-woocommerce'
+				),
+				$seconds
+			)
+			: sprintf(
+				/* translators: %d: a number of seconds. */
+				_n(
+					'Finding the matching products took longer than %d second, so the database query was stopped. Filter to fewer products and try again. If it keeps happening, ask your host to check the database server.',
+					'Finding the matching products took longer than %d seconds, so the database query was stopped. Filter to fewer products and try again. If it keeps happening, ask your host to check the database server.',
+					$seconds,
+					'wpmelon-advanced-bulk-edit-for-woocommerce'
+				),
+				$seconds
+			);
 	}
 
 	/**
@@ -493,6 +694,11 @@ class Products_Controller extends \WP_REST_Controller {
 			$request->get_param( 'shipping_class' ),
 			$filters
 		);
+
+		// Tax Status / Tax Class (#394): a param that is present but leaves no
+		// token matches nothing, never the whole catalogue.
+		$filters = Filter_Service::apply_tax_status_param( $request->get_param( 'tax_status' ), $filters );
+		$filters = Filter_Service::apply_tax_class_param( $request->get_param( 'tax_class' ), $filters );
 
 		$price_min = $request->get_param( 'price_min' );
 		if ( null !== $price_min && '' !== $price_min ) {
@@ -784,6 +990,36 @@ class Products_Controller extends \WP_REST_Controller {
 	}
 
 	/**
+	 * Arg definition of `tax_status` (#394), shared by the products and export
+	 * routes so the two cannot drift. Filter_Service::apply_tax_status_param() is
+	 * the sanitizer (per token, with the match-none rule for junk).
+	 *
+	 * @return array
+	 */
+	public static function tax_status_arg(): array {
+		return [
+			'description' => __( 'Comma-separated tax statuses (taxable, shipping, none).', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			'type'        => 'string',
+		];
+	}
+
+	/**
+	 * Arg definition of `tax_class` (#394), shared by the products and export
+	 * routes. No sanitize_callback, for the reason `shipping_class` has none:
+	 * sanitize_text_field() strips the percent-encoded octets of a non-Latin
+	 * class slug. Filter_Service::apply_tax_class_param() is the sanitizer
+	 * (sanitize_title() per token).
+	 *
+	 * @return array
+	 */
+	public static function tax_class_arg(): array {
+		return [
+			'description' => __( 'Comma-separated tax class tokens: standard, parent (Same as parent, variations) or a tax class slug.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			'type'        => 'string',
+		];
+	}
+
+	/**
 	 * Arg definition of `id_operator`, shared by the products and export routes
 	 * (#275) so its sanitiser cannot drift between them: sanitize_text_field()
 	 * HTML-encodes `<` and `>`, which breaks the operator whitelist match in
@@ -958,6 +1194,40 @@ class Products_Controller extends \WP_REST_Controller {
 				return is_numeric( $value ) ? true : new \WP_Error( 'rest_invalid_param', $invalid_message );
 			},
 		];
+	}
+
+	/**
+	 * Arg definition of the products route's `pinned_ids` (#393): products the
+	 * grid just created, returned on top of the page whether or not the filters
+	 * match them. Accepts an array or a CSV string like /by-ids' `ids`, so no
+	 * 'type' (an 'array' type would reject the CSV form before the sanitizer ran).
+	 *
+	 * @return array
+	 */
+	public static function pinned_ids_arg(): array {
+		return [
+			'description'       => __( 'Products to show on top of the page regardless of the filters, as an array or CSV string.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			'sanitize_callback' => [ self::class, 'sanitize_pinned_ids' ],
+		];
+	}
+
+	/**
+	 * Positive, unique ids, at most PINNED_LIMIT, in request order. Through
+	 * Product_Helper::normalize_product_ids() (intval + "> 0", never absint()).
+	 *
+	 * @param mixed $value Array, CSV string or nothing.
+	 * @return int[]
+	 */
+	public static function sanitize_pinned_ids( $value ): array {
+		if ( null === $value || '' === $value ) {
+			return [];
+		}
+		$raw = is_array( $value )
+			? $value
+			: ( is_scalar( $value ) ? preg_split( '/[,\s]+/', (string) $value, -1, PREG_SPLIT_NO_EMPTY ) : [] );
+		// Scalars only: intval() reads a nested array as 1, which would pin product 1.
+		$raw = is_array( $raw ) ? array_filter( $raw, 'is_scalar' ) : [];
+		return Product_Helper::normalize_product_ids( $raw, self::PINNED_LIMIT );
 	}
 
 	/**
@@ -1175,6 +1445,8 @@ class Products_Controller extends \WP_REST_Controller {
 				'description' => __( 'Comma-separated shipping class slugs.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				'type'        => 'string',
 			],
+			'tax_status' => self::tax_status_arg(),
+			'tax_class'  => self::tax_class_arg(),
 			'price_min' => self::numeric_filter_arg(
 				__( 'Minimum price filter.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				__( 'Price must be numeric.', 'wpmelon-advanced-bulk-edit-for-woocommerce' )

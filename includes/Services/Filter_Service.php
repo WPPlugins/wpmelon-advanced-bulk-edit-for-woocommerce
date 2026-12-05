@@ -36,23 +36,74 @@ class Filter_Service {
 	 * @return array The filters array.
 	 */
 	public static function apply_shipping_class_param( $raw, array $filters ): array {
+		return self::apply_token_list_param( $raw, $filters, 'shipping_class', 'sanitize_title' );
+	}
+
+	/**
+	 * Fold a raw `tax_status` REST param into a filters array (#394).
+	 *
+	 * Same junk semantics as apply_shipping_class_param(): a param that is
+	 * present but leaves no token raises `tax_status_match_none`, so a filter
+	 * that cannot be read never widens a page, an export or a bulk job to the
+	 * whole catalogue. Tokens are lowercased (WooCommerce lowercases the stored
+	 * value it reads); an unknown token is kept and simply matches nothing.
+	 *
+	 * @param mixed $raw     Raw request param (comma-separated statuses).
+	 * @param array $filters Filters array to extend.
+	 * @return array The filters array.
+	 */
+	public static function apply_tax_status_param( $raw, array $filters ): array {
+		return self::apply_token_list_param(
+			$raw,
+			$filters,
+			'tax_status',
+			static fn( string $token ): string => strtolower( sanitize_text_field( $token ) )
+		);
+	}
+
+	/**
+	 * Fold a raw `tax_class` REST param into a filters array (#394).
+	 *
+	 * Tokens: 'standard' (Standard), 'parent' (Same as parent) or a tax class
+	 * slug, each through sanitize_title() — the slug vocabulary WooCommerce
+	 * stores (percent-encoded for non-Latin names, which sanitize_text_field()
+	 * would strip). Junk-only input raises `tax_class_match_none`.
+	 *
+	 * @param mixed $raw     Raw request param (comma-separated tokens).
+	 * @param array $filters Filters array to extend.
+	 * @return array The filters array.
+	 */
+	public static function apply_tax_class_param( $raw, array $filters ): array {
+		return self::apply_token_list_param( $raw, $filters, 'tax_class', 'sanitize_title' );
+	}
+
+	/**
+	 * The shared comma-separated list parse behind the param folders above.
+	 *
+	 * @param mixed    $raw      Raw request param.
+	 * @param array    $filters  Filters array to extend.
+	 * @param string   $key      Filter key; the match-none flag is `{$key}_match_none`.
+	 * @param callable $sanitize Per-token sanitizer returning a string.
+	 * @return array The filters array.
+	 */
+	private static function apply_token_list_param( $raw, array $filters, string $key, callable $sanitize ): array {
 		if ( null === $raw || '' === $raw ) {
 			return $filters;
 		}
 
-		$slugs = array_values(
+		$tokens = array_values(
 			array_filter(
-				array_map( 'sanitize_title', explode( ',', (string) $raw ) ),
-				static fn( string $slug ): bool => '' !== $slug
+				array_map( static fn( string $token ): string => (string) $sanitize( $token ), explode( ',', (string) $raw ) ),
+				static fn( string $token ): bool => '' !== $token
 			)
 		);
 
-		if ( empty( $slugs ) ) {
-			$filters['shipping_class_match_none'] = true;
+		if ( empty( $tokens ) ) {
+			$filters[ $key . '_match_none' ] = true;
 			return $filters;
 		}
 
-		$filters['shipping_class'] = $slugs;
+		$filters[ $key ] = $tokens;
 		return $filters;
 	}
 
@@ -67,7 +118,8 @@ class Filter_Service {
 			'tags'           => $this->get_tags(),
 			'types'          => $this->get_product_type_options(),
 			'statuses'       => [ 'publish', 'draft', 'pending', 'private' ],
-			'stock_statuses' => [ 'instock', 'outofstock', 'onbackorder' ],
+			// WooCommerce's own list, custom statuses included (#426).
+			'stock_statuses' => Product_Helper::get_stock_status_keys(),
 			// Same list the grid editor gets via window.wcabeG2, from one cached
 			// source, so the filter and the column can never disagree on the
 			// vocabulary. Deliberately no count — see get_shipping_class_terms().

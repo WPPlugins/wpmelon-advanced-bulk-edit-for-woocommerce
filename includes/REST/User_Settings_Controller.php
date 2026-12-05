@@ -48,12 +48,19 @@ class User_Settings_Controller extends \WP_REST_Controller {
 				'default' => 'default',
 				'enum'    => [ 'compact', 'default', 'comfortable' ],
 			],
+			// Mirrors GRID_HEIGHT_PRESETS in assets/src/types/api.ts (#410).
+			'gridHeightPreset'    => [
+				'type'    => 'string',
+				'default' => 'auto',
+				'enum'    => [ 'auto', 'tall', 'full' ],
+			],
 			'columnState'         => [ 'type' => 'json',    'default' => null ],
 			'imagePreviewEnabled' => [ 'type' => 'boolean', 'default' => true ],
 			'autoLoadProducts'    => [ 'type' => 'boolean', 'default' => true ],
 			'showAdminBarShortcut' => [ 'type' => 'boolean', 'default' => true ],
 			'refreshAfterSave'    => [ 'type' => 'boolean', 'default' => true ],
 			'keepSelectionAfterSave' => [ 'type' => 'boolean', 'default' => true ],
+			'filterPanelOpen'     => [ 'type' => 'boolean', 'default' => false ],
 			// Working-layout draft (views working-state redesign). filterDraft is the
 			// filter half (view `filters` shape); activeViewId is the baseline pointer
 			// and the load-precedence "has-draft" marker (nullable — never (string)-cast).

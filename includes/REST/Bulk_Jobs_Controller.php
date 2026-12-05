@@ -176,7 +176,8 @@ class Bulk_Jobs_Controller extends \WP_REST_Controller {
 			$result = $this->service()->create( $args, get_current_user_id() );
 		} catch ( \RuntimeException $e ) {
 			// The only exceptions create() lets through: the products query lost its
-			// filters, or an extension filter could not decide what matches (#352).
+			// filters, an extension filter could not decide what matches (#352), or
+			// its statement ran out of its time limit or failed (#400).
 			return Products_Controller::query_error( $e );
 		}
 

@@ -226,6 +226,8 @@ class Admin {
 		// is built from them.
 		$attribute_schema = Services\Attribute_Service::get_attribute_schema();
 		$shipping_classes = Helpers\Product_Helper::get_shipping_class_terms();
+		$tax_classes      = Helpers\Product_Helper::get_tax_classes();
+		$stock_statuses   = Helpers\Product_Helper::get_stock_status_options();
 		$cogs_enabled     = Helpers\Product_Helper::is_cogs_enabled();
 
 		$config = [
@@ -283,6 +285,13 @@ class Admin {
 			// resolver all need the vocabulary synchronously, before any request
 			// resolves. The filter panel's copy arrives via GET /filters.
 			'shippingClasses'   => $shipping_classes,
+			// Additional tax classes as [ slug, name ] (#392), for the same
+			// synchronous readers. Standard ('') is not in the list.
+			'taxClasses'        => $tax_classes,
+			// WooCommerce's stock statuses as [ value, label ] in its own order,
+			// custom ones included (#426), for the same synchronous readers: the
+			// cell editor, the filter panel, Bulk Edit and Pro's paste.
+			'stockStatuses'     => $stock_statuses,
 			'pluginSettings'    => REST\Settings_Controller::get_all(),
 			'userSettings'      => REST\User_Settings_Controller::get_all(),
 			// Sync cursor (transport, not a setting) so the client seeds its _rev counter
@@ -291,7 +300,7 @@ class Admin {
 			// The (field, operation) pairs a bulk job accepts: the Bulk Edit panel
 			// offers "All matching products" only when every row is one (#298).
 			// An object even when empty, so the client always reads a map.
-			'bulkJobOperations' => (object) ( new Services\Bulk_Field_Registry( $attribute_schema, $shipping_classes, $cogs_enabled ) )->supported_operations(),
+			'bulkJobOperations' => (object) ( new Services\Bulk_Field_Registry( $attribute_schema, $shipping_classes, $cogs_enabled, $tax_classes, array_column( $stock_statuses, 'value' ) ) )->supported_operations(),
 			'bulkJobs'          => self::bulk_jobs_config(),
 			// Prices and the Black Friday phase for the upgrade dialog (#341).
 			'upgradeOffer'      => Helpers\Upgrade_Offer::js_config( Helpers\Upgrade_Offer::current_phase() ),

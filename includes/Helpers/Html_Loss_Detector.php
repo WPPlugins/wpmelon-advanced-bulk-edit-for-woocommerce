@@ -12,12 +12,13 @@ defined( 'ABSPATH' ) || exit;
 /**
  * Diffs HTML before and after `wp_kses_post()` and lists what was lost (#248).
  *
- * KSES only ever DELETES tokens (elements, comments) or EDITS attributes: it
+ * KSES mostly DELETES tokens (elements, comments) or EDITS attributes: it
  * removes attributes, filters CSS declarations through `safecss_filter_attr()`
- * and strips disallowed URL protocols. It never inserts. So both strings are
- * tokenised with `WP_HTML_Tag_Processor::next_token()` and walked with two
- * pointers: a before-token without a partner in the after-stream was removed,
- * a partnered tag has its decoded attribute maps compared.
+ * and strips disallowed URL protocols. Anything it inserts is reported as a
+ * generic change. So both strings are tokenised with
+ * `WP_HTML_Tag_Processor::next_token()` and walked with two pointers: a
+ * before-token without a partner in the after-stream was removed, a partnered
+ * tag has its decoded attribute maps compared.
  *
  * Harmless normalisation is never reported: entity encoding (`&` → `&amp;`,
  * `&#160;` ↔ `&nbsp;`), attribute quote style, tag / attribute name case and
@@ -25,6 +26,16 @@ defined( 'ABSPATH' ) || exit;
  *
  * Anything the walk cannot explain is reported as a generic `changed` loss —
  * over-reporting is acceptable, silently missing a loss is not.
+ *
+ * What KSES does with the content of a removed raw-content element depends on
+ * its parser: the legacy one keeps the text (`<script>a()</script>` leaves
+ * `a()`), the parser WordPress 7.2 ships drops it with the element (#385; a 7.2
+ * site can still run the legacy one through `wp_kses_force_legacy_parser`). The
+ * walk tries both models and uses the one the output fits; the element itself
+ * is reported either way. The 7.2 parser may also add markup (block delimiters,
+ * a closing `</template>`): that is over-reported as `changed`, never missed.
+ * Accepted gap: a removed raw element whose content spells an allowed element
+ * that KSES also dropped adds no `changed`.
  */
 class Html_Loss_Detector {
 
@@ -37,8 +48,9 @@ class Html_Loss_Detector {
 	/**
 	 * Elements the tag processor consumes whole, exposing their content as the
 	 * opener's modifiable text instead of separate tokens. When KSES removes
-	 * such an element it keeps the content as plain text, so the walk expands
-	 * them into opener / text / closer.
+	 * such an element it keeps the content as plain text (WordPress < 7.2) or
+	 * drops it (7.2+), so the walk expands them into opener / text / closer and
+	 * marks the text `raw`.
 	 */
 	private const RAW_CONTENT_ELEMENTS = [ 'SCRIPT', 'STYLE', 'TEXTAREA', 'TITLE', 'IFRAME', 'NOEMBED', 'NOFRAMES', 'XMP' ];
 
@@ -64,7 +76,18 @@ class Html_Loss_Detector {
 			return [ self::loss( 'changed' ) ];
 		}
 
-		return $this->walk( $before_tokens, $after_tokens );
+		// The sanitiser either kept the content of a removed raw-content element as
+		// text or dropped it with the element: use the model the output fits. A walk
+		// that had to give up did not fit; when neither fits, keep the first model.
+		$kept_gave_up = false;
+		$kept         = $this->walk( $before_tokens, $after_tokens, true, $kept_gave_up );
+		if ( ! $kept_gave_up ) {
+			return $kept;
+		}
+
+		$dropped_gave_up = false;
+		$dropped         = $this->walk( $before_tokens, $after_tokens, false, $dropped_gave_up );
+		return $dropped_gave_up ? $kept : $dropped;
 	}
 
 	/**
@@ -119,7 +142,7 @@ class Html_Loss_Detector {
 	/**
 	 * Tokenise into opener / closer / text / comment tokens with decoded values.
 	 *
-	 * @return list<array{kind: string, tag: string, attrs: array<string, string|bool>, text: string}>|null
+	 * @return list<array{kind: string, tag: string, attrs: array<string, string|bool>, text: string, raw: bool}>|null
 	 *         Null when the input cannot be tokenised to the end.
 	 */
 	private function tokenize( string $html ): ?array {
@@ -167,7 +190,7 @@ class Html_Loss_Detector {
 					// the element it becomes a decoded text node. RCDATA (TEXTAREA,
 					// TITLE) is already decoded by the processor — never decode twice.
 					$rcdata   = in_array( $tag, [ 'TEXTAREA', 'TITLE' ], true );
-					$tokens[] = self::token( 'text', '', [], $rcdata ? $text : html_entity_decode( $text, ENT_QUOTES | ENT_HTML5, 'UTF-8' ) );
+					$tokens[] = self::token( 'text', '', [], $rcdata ? $text : html_entity_decode( $text, ENT_QUOTES | ENT_HTML5, 'UTF-8' ), true );
 				}
 				$tokens[] = self::token( 'close', $tag, [], '' );
 			}
@@ -182,14 +205,17 @@ class Html_Loss_Detector {
 	 * several $before runs (a removed element used to separate them), so text
 	 * is consumed from the current after-run by prefix.
 	 *
-	 * @param list<array{kind: string, tag: string, attrs: array<string, string|bool>, text: string}> $before
-	 * @param list<array{kind: string, tag: string, attrs: array<string, string|bool>, text: string}> $after
+	 * @param list<array{kind: string, tag: string, attrs: array<string, string|bool>, text: string, raw: bool}> $before
+	 * @param list<array{kind: string, tag: string, attrs: array<string, string|bool>, text: string, raw: bool}> $after
+	 * @param bool $raw_kept Whether the content of a removed raw-content element stays in the output as text; false skips it.
+	 * @param bool $gave_up  Set when the output could not be explained token by token (a generic `changed` that ended the walk).
 	 * @return list<array{type: string, tag: string, attribute: string, detail: string}>
 	 */
-	private function walk( array $before, array $after ): array {
-		$losses = [];
-		$j      = 0;
-		$offset = 0; // Bytes of $after[ $j ]['text'] already matched.
+	private function walk( array $before, array $after, bool $raw_kept, bool &$gave_up ): array {
+		$losses      = [];
+		$j           = 0;
+		$offset      = 0; // Bytes of $after[ $j ]['text'] already matched.
+		$raw_removed = false; // Between the opener and the closer of a removed raw-content element.
 
 		foreach ( $before as $b ) {
 			$a = $after[ $j ] ?? null;
@@ -198,11 +224,17 @@ class Html_Loss_Detector {
 				if ( '' === $b['text'] ) {
 					continue;
 				}
+				if ( $b['raw'] && $raw_removed && ! $raw_kept ) {
+					$raw_removed = false;
+					continue;
+				}
+				$raw_removed = false;
 				$rest = ( null !== $a && 'text' === $a['kind'] ) ? substr( $a['text'], $offset ) : null;
 				if ( null === $rest || 0 !== strpos( $rest, $b['text'] ) ) {
 					// The walk can no longer explain the output: report and stop,
 					// rather than mis-attribute everything that follows.
 					$losses[] = self::loss( 'changed' );
+					$gave_up  = true;
 					return $losses;
 				}
 				$offset += strlen( $b['text'] );
@@ -216,6 +248,10 @@ class Html_Loss_Detector {
 			// A tag or comment while part of an after-text run is still unconsumed
 			// means the output joined two text runs across it: it was removed.
 			$partnered = 0 === $offset && null !== $a && $a['kind'] === $b['kind'] && $a['tag'] === $b['tag'];
+
+			if ( $partnered ) {
+				$raw_removed = false;
+			}
 
 			if ( $partnered && 'comment' === $b['kind'] && $a['text'] !== $b['text'] ) {
 				$losses[] = self::loss( 'comment_changed' );
@@ -233,7 +269,10 @@ class Html_Loss_Detector {
 
 			// Unpartnered: removed. Closers of removed elements are not separate losses.
 			if ( 'open' === $b['kind'] ) {
-				$losses[] = self::loss( 'element_removed', $b['tag'] );
+				$losses[]    = self::loss( 'element_removed', $b['tag'] );
+				$raw_removed = in_array( $b['tag'], self::RAW_CONTENT_ELEMENTS, true );
+			} elseif ( 'close' === $b['kind'] ) {
+				$raw_removed = false;
 			} elseif ( 'comment' === $b['kind'] ) {
 				$losses[] = self::loss( 'comment_removed' );
 			} elseif ( 'other' === $b['kind'] ) {
@@ -244,6 +283,7 @@ class Html_Loss_Detector {
 		if ( $j < count( $after ) || 0 !== $offset ) {
 			// Output left over that no input token produced.
 			$losses[] = self::loss( 'changed' );
+			$gave_up  = true;
 		}
 
 		return $losses;
@@ -366,14 +406,16 @@ class Html_Loss_Detector {
 
 	/**
 	 * @param array<string, string|bool> $attrs
-	 * @return array{kind: string, tag: string, attrs: array<string, string|bool>, text: string}
+	 * @param bool $raw Whether the text is the content of a raw-content element.
+	 * @return array{kind: string, tag: string, attrs: array<string, string|bool>, text: string, raw: bool}
 	 */
-	private static function token( string $kind, string $tag, array $attrs, string $text ): array {
+	private static function token( string $kind, string $tag, array $attrs, string $text, bool $raw = false ): array {
 		return [
 			'kind'  => $kind,
 			'tag'   => $tag,
 			'attrs' => $attrs,
 			'text'  => $text,
+			'raw'   => $raw,
 		];
 	}
 

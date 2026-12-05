@@ -2,9 +2,9 @@
 Contributors: wpmelon
 Tags: bulk edit, product editor, product bulk edit, woocommerce products, inventory
 Requires at least: 6.0
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 8.0
-Stable tag: 1.6.0
+Stable tag: 1.7.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -32,9 +32,9 @@ No rebuilding of your catalog on a third-party server. No syncing. Less waiting.
 * **Variations inline** — expand any variable product and edit its variations as child rows, with the parent–child grouping preserved when you sort
 * **Fill handle** — drag a cell down (or up) to copy its value to neighboring cells, Excel-style
 * **Bulk operations** — apply percentage price adjustments, find-and-replace, text append and prepend, and bulk category and tag assignment to the selected rows or to every product matching your filters, with a preview of what will change before anything is saved
-* **Wide field coverage** — prices, stock, SKUs, GTIN / UPC / EAN / ISBN, slugs, statuses, descriptions (with a visual editor), purchase notes, categories, tags, shipping class, menu order, upsells and cross-sells, product URL and button text for external products, and more
+* **Wide field coverage** — prices, stock, SKUs, GTIN / UPC / EAN / ISBN, slugs, statuses, descriptions (with a visual editor), purchase notes, categories, tags, shipping class, tax status and tax class, menu order, upsells and cross-sells, product URL and button text for external products, and more
 * **Saved views** — save filter sets and column layouts as named views for one-click recall, and share them between sites with view import/export
-* **Filters** — filter by category (include or exclude), tags, product type, stock status, name, SKU and GTIN (with exact/contains match modes and CSV SKU lists), description, dates created, modified, on sale, or image uploaded, and more
+* **Filters** — filter by category (include or exclude), tags, product type, stock status, tax status, tax class, name, SKU and GTIN (with exact/contains match modes and CSV SKU lists), description, dates created, modified, on sale, or image uploaded, and more
 * **Column management** — show, hide, reorder, resize, and pin columns; each user's layout is saved separately
 * **Whole-catalog sorting** — sort any column and the entire catalog is ordered across pages, not just the products on the current page; numbers sort as numbers, empty values stay at the end, and variable products rank by their variations
 * **Keyboard shortcuts** — navigate and edit without touching the mouse; arrow keys move between cells even while you are typing
@@ -43,6 +43,7 @@ No rebuilding of your catalog on a third-party server. No syncing. Less waiting.
 * **CSV export** — export the current filtered view to CSV in one click, in the grid's sort order, with your choice of comma, semicolon, or tab delimiter, including large catalogs
 * **Dark mode** — switch between light and dark themes
 * **Fast loading** — virtualized rendering handles thousands of products without the browser choking, with a configurable page size
+* **Custom stock statuses** — stock statuses added by other plugins show under their own names and can be set, filtered and bulk edited
 * **Plays well with others** — products from third-party type plugins (such as YITH bundles or subscriptions) appear in the grid with their common fields editable, and an optional setting re-fires WordPress save hooks so sync and cache plugins stay in step
 
 = Catalog Health =
@@ -74,7 +75,7 @@ Variable products and their variations are treated as related rows in the grid, 
 
 = Pro version =
 
-If you need more — paste from Excel/Google Sheets, Edit all selected (one cell edit applied to every selected product), saved Bulk Edit presets, Operation History with restore (bulk edits on all matching products included, with before / after previews), regex find-and-replace, price rounding, custom and ACF meta field editing, custom taxonomies, bulk variation creation, variation attribute editing, WPML support, Catalog Health feed readiness checks, a weekly Catalog Health email and watched views, fine-grained selection tools for the current grid page, and more — there is a paid Pro version available at [wpmelon.com](https://wpmelon.com/bulk-edit/).
+If you need more — paste from Excel/Google Sheets, Edit all selected (one cell edit applied to every selected product), saved Bulk Edit presets, Operation History to undo saved edits (bulk edits on all matching products included, with before / after previews), regex find-and-replace, price rounding, custom and ACF meta field editing (ACF WYSIWYG fields included, with the visual editor), custom product attributes (add, rename, delete and edit them in the grid), custom taxonomies, bulk variation creation, variation attribute editing, WPML support, Catalog Health feed readiness checks, a weekly Catalog Health email and watched views, fine-grained selection tools for the current grid page, and more — there is a paid Pro version available at [wpmelon.com](https://wpmelon.com/bulk-edit/).
 
 The free version is genuinely useful on its own. Pro is for stores that need more advanced bulk-editing workflows or fields the free version doesn’t touch.
 
@@ -126,11 +127,11 @@ No. Catalog Health only reads and counts. Every fix is a bulk edit: you see a pr
 
 = Is there a Pro version? =
 
-Yes. Pro adds paste from Excel/Google Sheets, Operation History with restore, regex find-and-replace, price rounding, custom and ACF meta field editing, custom taxonomies, bulk variation creation, variation attribute editing, WPML support, Catalog Health feed readiness checks, a weekly Catalog Health email and watched views, fine-grained selection tools for the current grid page, and more. It's available at [wpmelon.com](https://wpmelon.com/bulk-edit/). The free version is a complete, standalone tool — Pro extends it, it doesn't gate it.
+Yes. Pro adds paste from Excel/Google Sheets, Operation History to undo saved edits, regex find-and-replace, price rounding, custom and ACF meta field editing (ACF WYSIWYG included), custom product attributes, custom taxonomies, bulk variation creation, variation attribute editing, WPML support, Catalog Health feed readiness checks, a weekly Catalog Health email and watched views, fine-grained selection tools for the current grid page, and more. It's available at [wpmelon.com](https://wpmelon.com/bulk-edit/). The free version is a complete, standalone tool — Pro extends it, it doesn't gate it.
 
 = What does Operation History store? (Pro) =
 
-Operation History is a Pro feature, currently in beta and off by default. When you turn it on, each bulk save is recorded locally so you can review it later and restore previous field values. Each record stores the before and after values of the fields that save changed, the product and variation IDs involved, the user who made the change, and timestamps. The data lives in custom database tables on your own site and is never sent off-site. Records are kept for 30 days by default (configurable) and pruned automatically. You can turn recording on or off, clear the history at any time, and optionally have all history data removed when you uninstall Pro. The free version records nothing and creates no history tables.
+Operation History is a Pro feature, off by default. When you turn it on, each bulk save is recorded locally so you can review it later and restore previous field values. Each record stores the before and after values of the fields that save changed, the product and variation IDs involved, the user who made the change, and timestamps. The data lives in custom database tables on your own site and is never sent off-site. Records are kept for 30 days by default (configurable) and pruned automatically. You can turn recording on or off, clear the history at any time, and optionally have all history data removed when you uninstall Pro. The free version records nothing and creates no history tables.
 
 = Does it support custom post types? =
 
@@ -159,6 +160,24 @@ Nothing. No data is lost, no cleanup is needed. The plugin only reads and writes
 7. Catalog Health — a catalog score, each check with its count, Show products and Fix in bulk.
 
 == Changelog ==
+
+= 1.7.0 =
+* Added Tax Status and Tax Class columns. Change them in the grid, in Bulk Edit (including All matching products), sort the whole catalogue by them, and export them to CSV. Variations can be set to their own tax class, Standard, or Same as parent, as in WooCommerce's product editor.
+* Added Tax Status and Tax Class filters to the Filters panel. Narrow the grid to, say, everything on Reduced rate or everything not taxable, then edit, export or bulk-edit just those products. With variations included, a variation set to Same as parent matches its parent's class, and Same as parent is a choice of its own. Saved views keep both filters.
+* Added a Grid Height option to the settings menu. Choose Tall or Full to keep a taller product grid when the Filters or Bulk Edit panel is open; the page scrolls when it doesn't fit.
+* Press Enter on a Description, Short Description or Purchase Note cell to open its editor from the keyboard.
+* Stock statuses added by other plugins or custom code can now be set, filtered and bulk edited, and the grid shows each status under WooCommerce's own name.
+* The Filters panel stays the way you left it. Leave it open and it is open again the next time you load the Bulk Edit page, and switching to another view no longer closes it.
+* Permanently deleting up to 5 variations or simple products no longer asks you to type DELETE. Larger deletes, and any delete that includes a variable product, still do.
+* The close button (×) in dialogs is easier to see, especially in dark mode.
+* Product titles in the grid now use the full width of the Title column. The edit, view and select-variations icons appear over the end of the title when you hover a row, instead of always taking space.
+* A product you create or duplicate in the grid no longer disappears when your filters or sort would hide it. It stays at the top, selected, until you change the filters, sort or page.
+* Fixed the grid failing with only "Failed to load products" on pages with many variations. Pages are now built in smaller steps, so much larger pages load on the same server, and a page that is still too large for the server's memory says so and suggests a number of products per page that fits.
+* Fixed sorting by Stock Qty, Backorders, Weight, Length, Width, Height, Sale price, the sale dates, Manage stock, Cost of goods, Shipping Class, Tax Class or Image uploaded taking many minutes, and slowing down the whole site, on stores whose database server is MariaDB.
+* Fixed a slow sort or filter keeping the database busy for many minutes after the grid had already given up, which could slow down the whole site. The grid now stops waiting after 20 seconds, and the grid, the CSV export and Bulk Edit's "All matching products" tell you it took too long instead of showing no products.
+* Fixed the warning after saving a description or purchase note with removed HTML on WordPress 7.2: it now names every removed element (a script, iframe or style block) instead of stopping at a vague "HTML changed by the WordPress content filter".
+* Fixed product images in the grid's image column sitting at the top of the row instead of being centred.
+* Fixed saved column layouts resetting on stores with more than 100 columns. The limit is now 300.
 
 = 1.6.0 =
 * Added Catalog Health (WooCommerce → Catalog Health, or the toolbar): it checks your catalog for common problems (missing prices, negative stock, missing images, SKUs or weights, duplicate SKUs, sales that ended without the price going back, and more), gives it a score from 0 to 100, and shows the affected products in the grid with one click. Checks that do not fit your store can be muted.
@@ -293,6 +312,9 @@ Nothing. No data is lost, no cleanup is needed. The plugin only reads and writes
 * Initial release.
 
 == Upgrade Notice ==
+
+= 1.7.0 =
+Tax status and tax class columns and filters, custom stock statuses, a Grid Height option, faster sorting on MariaDB, and large pages that load instead of failing.
 
 = 1.6.0 =
 Catalog Health: a catalog score, 14 checks with Show products and Fix in bulk (previewed before saving), and a Dashboard widget. Title filter match modes, Alt+F / Alt+B shortcuts, and fixes.

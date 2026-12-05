@@ -176,7 +176,10 @@ class Bulk_Job_Service {
 	 * @param int $user_id The creating user.
 	 * @return array|\WP_Error The status payload, or a 400 / 500 error.
 	 * @throws \RuntimeException When the products query lost its filters (another plugin
-	 *                           altered it): get_matching_product_ids(). Never read as "no matches".
+	 *                           altered it), or its statement ran out of its time limit or
+	 *                           failed (Query_Timeout_Exception / Query_Failed_Exception, #400):
+	 *                           get_matching_product_ids(), get_variation_count(). Never read as
+	 *                           "no matches".
 	 */
 	public function create( array $args, int $user_id ) {
 		Bulk_Job_Schema::maybe_install();

@@ -50,6 +50,14 @@ class Export_Service {
 	protected ?array $shipping_class_names = null;
 
 	/**
+	 * Lazily built slug => name map for the Tax Class column (#392), like
+	 * $shipping_class_names.
+	 *
+	 * @var array<string, string>|null
+	 */
+	protected ?array $tax_class_names = null;
+
+	/**
 	 * Ordered map of exportable field => CSV header label.
 	 *
 	 * IMPORTANT: Labels are intentionally English-only and are NOT
@@ -78,6 +86,8 @@ class Export_Service {
 		'regular_price'      => 'Regular Price',
 		'sale_price'         => 'Sale Price',
 		'cogs_value'         => 'Cost of Goods',
+		'product_tax_status' => 'Tax Status',
+		'product_tax_class'  => 'Tax Class',
 		'stock_quantity'     => 'Stock Qty',
 		'stock_status'       => 'Stock Status',
 		'catalog_visibility' => 'Visibility',
@@ -441,6 +451,27 @@ class Export_Service {
 					}
 				}
 				return $this->shipping_class_names[ $slug ] ?? $slug;
+
+			case 'product_tax_class':
+				// What the grid shows (#392): the class NAME, Standard for '', and
+				// Same as parent for a variation's 'parent'. English like Yes / No:
+				// CSV is an interchange format. A slug whose class has since been
+				// deleted falls back to the slug rather than blanking. Tax status
+				// exports its raw value (taxable / shipping / none), like backorders.
+				if ( ! array_key_exists( $column, $product ) ) {
+					return '';
+				}
+				$slug = (string) $value;
+				if ( '' === $slug ) {
+					return 'Standard';
+				}
+				if ( 'parent' === $slug ) {
+					return 'Same as parent';
+				}
+				if ( null === $this->tax_class_names ) {
+					$this->tax_class_names = array_column( Product_Helper::get_tax_classes(), 'name', 'slug' );
+				}
+				return $this->tax_class_names[ $slug ] ?? $slug;
 
 			default:
 				return (string) $value;

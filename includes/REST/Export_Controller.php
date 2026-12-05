@@ -12,6 +12,8 @@ use WCABE_G2\Helpers\Product_Helper;
 use WCABE_G2\Services\Export_Service;
 use WCABE_G2\Services\Filter_Match_Exception;
 use WCABE_G2\Services\Product_Service;
+use WCABE_G2\Services\Query_Failed_Exception;
+use WCABE_G2\Services\Query_Timeout_Exception;
 use WCABE_G2\Services\View_Service;
 
 defined( 'ABSPATH' ) || exit;
@@ -155,6 +157,9 @@ class Export_Controller extends \WP_REST_Controller {
 						'description' => __( 'Comma-separated shipping class slugs.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 						'type'        => 'string',
 					],
+					// Shared with the products route (#394).
+					'tax_status'         => Products_Controller::tax_status_arg(),
+					'tax_class'          => Products_Controller::tax_class_arg(),
 					// Numeric range bounds share the grid's definitions so a non-numeric
 					// value is a 400 here too (see Products_Controller::numeric_filter_arg()).
 					'price_min'          => Products_Controller::numeric_filter_arg(
@@ -381,9 +386,10 @@ class Export_Controller extends \WP_REST_Controller {
 
 		try {
 			$stream = $this->build_csv_stream( $request );
-		} catch ( Filter_Match_Exception $e ) {
-			// An extension filter could not decide what matches (#352): its own
-			// message, as the grid shows it, rather than the generic failure below.
+		} catch ( Filter_Match_Exception | Query_Timeout_Exception | Query_Failed_Exception $e ) {
+			// An extension filter could not decide what matches (#352), or the
+			// products statement ran out of its time limit or failed (#400): the
+			// grid's own error, rather than the generic failure below.
 			return Products_Controller::query_error( $e );
 		} catch ( \Throwable $e ) {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- no logging abstraction exists in this codebase (grepped); this is the standard PHP fallback so the underlying cause isn't lost once it's converted to a generic JSON message below.

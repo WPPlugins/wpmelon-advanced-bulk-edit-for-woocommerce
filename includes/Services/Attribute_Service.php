@@ -42,9 +42,9 @@ class Attribute_Service {
 	 */
 	private static $registry_hazards = null;
 
-	// TODO: Custom per-product text attributes (non-taxonomy) are not supported.
-	// Global taxonomy-backed attributes only. Per-product attributes are a different
-	// data model (no shared terms, no taxonomy) and will be handled in a later phase.
+	// Custom per-product (non-taxonomy) attributes are Pro's `cattr_*` columns (#167).
+	// The `attr_*` columns and this code stay global-taxonomy-only: never use the
+	// `attr_` prefix for custom attributes.
 
 	/**
 	 * Get schema for all global product attributes.

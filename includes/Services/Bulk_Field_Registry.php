@@ -80,6 +80,12 @@ class Bulk_Field_Registry {
 	/** The Bulk Edit panel's "no shipping class" value (SHIPPING_CLASS_BULK_NONE). */
 	public const SHIPPING_CLASS_BULK_NONE = 'wcabe:none';
 
+	/** The Bulk Edit panel's "Standard" tax class value (TAX_CLASS_BULK_STANDARD, #392). */
+	public const TAX_CLASS_BULK_STANDARD = 'wcabe:standard';
+
+	/** A variation's "Same as parent" tax class value (#392). */
+	public const TAX_CLASS_PARENT = 'parent';
+
 	/** Native data types (FIELD_REGISTRY). gallery_image_ids has none, as in TypeScript. */
 	private const NATIVE_TYPES = [
 		'name'               => 'text',
@@ -113,6 +119,8 @@ class Bulk_Field_Registry {
 		'manage_stock'       => 'boolean',
 		'backorders'         => 'select',
 		'shipping_class'     => 'select',
+		'product_tax_status' => 'select',
+		'product_tax_class'  => 'select',
 		'image_id'           => 'integer',
 		'menu_order'         => 'integer',
 		'upsell_ids'         => 'products',
@@ -147,11 +155,18 @@ class Bulk_Field_Registry {
 	 * @param array|null $attribute_schema Attribute_Service::get_attribute_schema() rows; null reads it.
 	 * @param array|null $shipping_classes Product_Helper::get_shipping_class_terms() rows; null reads them.
 	 * @param bool|null  $cogs_enabled     Whether Cost of Goods is on; null reads it.
+	 * @param array|null $tax_classes      Product_Helper::get_tax_classes() rows; null reads them.
+	 * @param array|null $stock_statuses   Product_Helper::get_stock_status_keys(); null reads them (#426).
 	 */
-	public function __construct( ?array $attribute_schema = null, ?array $shipping_classes = null, ?bool $cogs_enabled = null ) {
+	public function __construct( ?array $attribute_schema = null, ?array $shipping_classes = null, ?bool $cogs_enabled = null, ?array $tax_classes = null, ?array $stock_statuses = null ) {
 		$this->cogs_enabled = $cogs_enabled ?? Product_Helper::is_cogs_enabled();
 
-		foreach ( self::native_definitions( $shipping_classes ?? Product_Helper::get_shipping_class_terms() ) as $field => $definition ) {
+		$natives = self::native_definitions(
+			$shipping_classes ?? Product_Helper::get_shipping_class_terms(),
+			$tax_classes ?? Product_Helper::get_tax_classes(),
+			$stock_statuses ?? Product_Helper::get_stock_status_keys()
+		);
+		foreach ( $natives as $field => $definition ) {
 			$this->fields[ $field ] = $definition;
 		}
 
@@ -283,15 +298,28 @@ class Bulk_Field_Registry {
 	 * The native fields, in the Bulk Edit panel's order (getAllBulkFields()).
 	 *
 	 * @param array $shipping_classes Rows with a `slug`.
+	 * @param array $tax_classes      Rows with a `slug`.
+	 * @param array $stock_statuses   Stock status keys, WooCommerce's order.
 	 * @return array<string, array>
 	 */
-	private static function native_definitions( array $shipping_classes ): array {
+	private static function native_definitions( array $shipping_classes, array $tax_classes, array $stock_statuses ): array {
 		$shipping_options = [ self::SHIPPING_CLASS_BULK_NONE ];
 		foreach ( $shipping_classes as $class ) {
 			if ( is_array( $class ) && isset( $class['slug'] ) && is_string( $class['slug'] ) ) {
 				$shipping_options[] = $class['slug'];
 			}
 		}
+		// Standard, Same as parent (variations only), then the site's classes
+		// (getTaxClassBulkOptions()).
+		$tax_class_options = [ self::TAX_CLASS_BULK_STANDARD, self::TAX_CLASS_PARENT ];
+		foreach ( $tax_classes as $class ) {
+			if ( is_array( $class ) && isset( $class['slug'] ) && is_string( $class['slug'] ) ) {
+				$tax_class_options[] = $class['slug'];
+			}
+		}
+
+		// WooCommerce's stock statuses, custom ones included (#426).
+		$stock_status_options = array_values( array_filter( array_map( 'strval', $stock_statuses ), 'strlen' ) );
 
 		$set = [ 'set' ];
 
@@ -321,7 +349,7 @@ class Bulk_Field_Registry {
 			'sku'                => [ 'text', __( 'SKU', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), null, null ],
 			'global_unique_id'   => [ 'text', __( 'GTIN, UPC, EAN, or ISBN', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), null, null ],
 			'stock_quantity'     => [ 'numeric', __( 'Stock Quantity', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), null, null ],
-			'stock_status'       => [ 'select', __( 'Stock Status', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), null, [ 'instock', 'outofstock', 'onbackorder' ] ],
+			'stock_status'       => [ 'select', __( 'Stock Status', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), null, $stock_status_options ],
 			'manage_stock'       => [ 'select', __( 'Manage Stock', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), null, self::YES_NO ],
 			'backorders'         => [ 'select', __( 'Backorders', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), null, [ 'no', 'notify', 'yes' ] ],
 			'weight'             => [ 'numeric', __( 'Weight', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), null, null ],
@@ -338,6 +366,8 @@ class Bulk_Field_Registry {
 			'upsell_ids'         => [ 'products', __( 'Upsells', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), null, null ],
 			'cross_sell_ids'     => [ 'products', __( 'Cross-sells', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), null, null ],
 			'shipping_class'     => [ 'select', __( 'Shipping Class', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), null, $shipping_options ],
+			'product_tax_status' => [ 'select', __( 'Tax Status', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), null, [ 'taxable', 'shipping', 'none' ] ],
+			'product_tax_class'  => [ 'select', __( 'Tax Class', 'wpmelon-advanced-bulk-edit-for-woocommerce' ), null, $tax_class_options ],
 		];
 
 		$fields = [];
@@ -547,17 +577,18 @@ class Bulk_Field_Registry {
 	/**
 	 * The native registry in the shape of tests/fixtures/bulk-field-registry.json,
 	 * which the TypeScript registry is compared against too. Labels are left
-	 * out (translated), and shipping-class options are the site's own.
+	 * out (translated), and shipping-class, tax-class and stock-status options are
+	 * the site's own.
 	 *
 	 * @return array<string, mixed>
 	 */
 	public static function native_contract(): array {
 		$bulk_fields = [];
-		foreach ( self::native_definitions( [] ) as $field => $definition ) {
+		foreach ( self::native_definitions( [], [], [] ) as $field => $definition ) {
 			$bulk_fields[ $field ] = [
 				'type'       => $definition['bulk_type'],
 				'operations' => $definition['operations'] ?? self::OPERATIONS_BY_TYPE[ $definition['bulk_type'] ],
-				'options'    => 'shipping_class' === $field ? 'dynamic' : $definition['options'],
+				'options'    => in_array( $field, [ 'shipping_class', 'product_tax_class', 'stock_status' ], true ) ? 'dynamic' : $definition['options'],
 			];
 		}
 

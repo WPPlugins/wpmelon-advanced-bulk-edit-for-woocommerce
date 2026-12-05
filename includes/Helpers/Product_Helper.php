@@ -128,6 +128,92 @@ class Product_Helper {
 	}
 
 	/**
+	 * The site's additional tax classes, as [ 'slug' => ..., 'name' => ... ], in
+	 * WooCommerce's own order (#392). Standard is not a class: it is the empty
+	 * slug '', and every caller adds it itself.
+	 *
+	 * Left out, because WC_Product::set_tax_class() would silently save them as
+	 * Standard: the slug 'standard' (mapped to ''), and a slug sanitize_title()
+	 * changes — the setter sanitizes before comparing with the stored slugs, so
+	 * a class created in code with a slug like 'My_Class' can never be stored
+	 * (WooCommerce's own screens always create sanitized slugs). No request
+	 * cache: WC_Tax keeps the list in the object cache and clears it when a
+	 * class is created or deleted.
+	 *
+	 * @return array<int, array{slug: string, name: string}>
+	 */
+	public static function get_tax_classes(): array {
+		$result = [];
+		foreach ( \WC_Tax::get_tax_rate_classes() as $class ) {
+			$slug = is_object( $class ) && isset( $class->slug ) ? (string) $class->slug : '';
+			if ( '' === $slug || 'standard' === $slug || sanitize_title( $slug ) !== $slug ) {
+				continue;
+			}
+			$result[] = [
+				'slug' => $slug,
+				'name' => (string) $class->name,
+			];
+		}
+		return $result;
+	}
+
+	/**
+	 * The slugs of get_tax_classes().
+	 *
+	 * @return string[]
+	 */
+	public static function get_tax_class_slugs(): array {
+		return array_column( self::get_tax_classes(), 'slug' );
+	}
+
+	/**
+	 * The stock statuses WooCommerce accepts, as [ 'value' => ..., 'label' => ... ],
+	 * in WooCommerce's own order (#426): wc_get_product_stock_status_options(),
+	 * which a site extends, relabels or trims through the
+	 * `woocommerce_product_stock_status_options` filter. WC_Product::set_stock_status()
+	 * accepts exactly these keys and stores 'instock' for anything else, so this is
+	 * the one list the save, the filter options, the bulk registry and the client
+	 * read.
+	 *
+	 * Keys are cast to strings and empty ones skipped; a non-string or empty label
+	 * falls back to the key. The save compares a sanitize_text_field()ed value with
+	 * these keys, so a key that function would change (tags, line breaks, edge
+	 * spaces) can never be saved: accepted, since stock status keys are slugs in
+	 * practice.
+	 *
+	 * Read per call, never cached: the filter can change within a request (tests,
+	 * a long WP-Cron run). A plugin that adds its filter only under is_admin() has
+	 * its status listed on the admin page but refused by the REST save and the
+	 * WP-Cron apply, where is_admin() is false: visible, never a silent 'instock'.
+	 *
+	 * @return array<int, array{value: string, label: string}>
+	 */
+	public static function get_stock_status_options(): array {
+		$options = function_exists( 'wc_get_product_stock_status_options' ) ? wc_get_product_stock_status_options() : [];
+		$result  = [];
+		foreach ( (array) $options as $key => $label ) {
+			$value = (string) $key;
+			if ( '' === $value ) {
+				continue;
+			}
+			$result[] = [
+				'value' => $value,
+				'label' => is_string( $label ) && '' !== $label ? $label : $value,
+			];
+		}
+		return $result;
+	}
+
+	/**
+	 * The values of get_stock_status_options().
+	 *
+	 * @return string[]
+	 */
+	public static function get_stock_status_keys(): array {
+		return array_column( self::get_stock_status_options(), 'value' );
+	}
+
+	/**
 	 * Whether WooCommerce's Cost of Goods Sold feature is enabled.
 	 *
 	 * Intentionally NOT memoized: the underlying option already lives in WP's
@@ -353,6 +439,12 @@ class Product_Helper {
 			// WooCommerce's own shipping_class query var matches on slug, so the
 			// grid, the filter, the save payload and the CSV all speak one format.
 			'shipping_class'         => self::get_shipping_class_slug( $product ),
+			// Tax status and tax class (#392), 'edit' context: the stored values,
+			// unfiltered. Keys are product_tax_*, not WooCommerce's tax_* prop names,
+			// because Pro reads every tax_* key as a custom taxonomy column.
+			// Tax class '' is Standard (WooCommerce reads a deleted class as '' too).
+			'product_tax_status'     => $product->get_tax_status( 'edit' ),
+			'product_tax_class'      => $product->get_tax_class( 'edit' ),
 		];
 
 		return apply_filters( 'wcabe_g2_format_product', $data, $product );
@@ -821,6 +913,12 @@ class Product_Helper {
 			// WC's view-context getter would inherit the parent's class here and
 			// make every inheriting variation look like it stores an override.
 			'shipping_class'         => self::get_shipping_class_slug( $variation ),
+			// Tax class (#392) — the variation's OWN value: 'parent' ("Same as
+			// parent", also what WooCommerce reads when no _tax_class row exists),
+			// '' (Standard) or a class slug. 'edit' context is load-bearing: view
+			// context resolves 'parent' to the parent's class. No product_tax_status:
+			// a variation has none of its own (WooCommerce copies the parent's on read).
+			'product_tax_class'      => $variation->get_tax_class( 'edit' ),
 		];
 
 		return apply_filters( 'wcabe_g2_format_variation', $data, $variation );

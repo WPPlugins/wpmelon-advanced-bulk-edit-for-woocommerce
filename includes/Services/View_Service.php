@@ -14,6 +14,12 @@ defined( 'ABSPATH' ) || exit;
 class View_Service {
 
 	/**
+	 * Most column-state entries a saved layout may carry; more is dropped entirely.
+	 * Mirrored by MAX_COLUMN_STATE_ENTRIES in assets/src/utils/view-import-export.ts.
+	 */
+	public const MAX_COLUMN_STATE_ENTRIES = 300;
+
+	/**
 	 * Migrate pre-Phase-B saved-view filter shape to the extension_filters bag.
 	 *
 	 * Pre-Phase-B shape: separate top-level acf_filters / custom_meta_filters /
@@ -261,7 +267,7 @@ class View_Service {
 	 * @return array
 	 */
 	public static function sanitize_column_state( array $state ): array {
-		if ( count( $state ) > 100 ) {
+		if ( count( $state ) > self::MAX_COLUMN_STATE_ENTRIES ) {
 			return [];
 		}
 
@@ -461,6 +467,24 @@ class View_Service {
 			'shipping_class'          => array_values(
 				array_filter(
 					array_map( 'sanitize_title', (array) ( $filters['shipping_class'] ?? [] ) ),
+					static fn( string $slug ): bool => '' !== $slug
+				)
+			),
+			// Tax Status / Tax Class (#394), the shipping_class shape. Values no
+			// longer known (a deleted tax class) are KEPT: the query matches nothing
+			// for them, while dropping them would widen the view to the catalogue.
+			'tax_status'              => array_values(
+				array_filter(
+					array_map(
+						static fn( $value ): string => strtolower( sanitize_text_field( (string) $value ) ),
+						(array) ( $filters['tax_status'] ?? [] )
+					),
+					static fn( string $value ): bool => '' !== $value
+				)
+			),
+			'tax_class'               => array_values(
+				array_filter(
+					array_map( 'sanitize_title', (array) ( $filters['tax_class'] ?? [] ) ),
 					static fn( string $slug ): bool => '' !== $slug
 				)
 			),

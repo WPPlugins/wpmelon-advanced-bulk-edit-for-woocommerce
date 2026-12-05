@@ -309,6 +309,22 @@ class Bulk_Engine {
 	}
 
 	/**
+	 * Whether an operation's VALUE applies to a row the field applies to
+	 * (operationAppliesToRow()). The one value-dependent case (#392): "Same as
+	 * parent" exists for a variation's tax class only, so it does not apply to
+	 * any other row, which is left as it is.
+	 *
+	 * @param string               $product_type The row's type.
+	 * @param array<string, mixed> $operation    The operation.
+	 */
+	public static function operation_applies( string $product_type, array $operation ): bool {
+		return ! ( 'product_tax_class' === ( $operation['field'] ?? null )
+			&& 'set' === ( $operation['operation'] ?? null )
+			&& Bulk_Field_Registry::TAX_CLASS_PARENT === ( $operation['value'] ?? null )
+			&& 'variation' !== $product_type );
+	}
+
+	/**
 	 * Whether WooCommerce sets the row's stock status itself, so a manual value
 	 * would be overwritten on save (#327; stockFieldLock()): External is always
 	 * in stock, a product that manages stock derives it from its quantity, a
@@ -371,7 +387,8 @@ class Bulk_Engine {
 
 			$manage_stock = array_key_exists( 'manage_stock', $context ) ? $context['manage_stock'] : null;
 			$parent_stock = array_key_exists( 'parent_manages_stock', $context ) ? $context['parent_manages_stock'] : null;
-			if ( ! $this->is_applicable( $type, $field, Bulk_Value::truthy( $manage_stock ), Bulk_Value::truthy( $parent_stock ) ) ) {
+			if ( ! $this->is_applicable( $type, $field, Bulk_Value::truthy( $manage_stock ), Bulk_Value::truthy( $parent_stock ) )
+				|| ! self::operation_applies( $type, $operation ) ) {
 				$skipped[] = $field;
 				continue;
 			}
@@ -564,6 +581,11 @@ class Bulk_Engine {
 				if ( 'shipping_class' === $field ) {
 					$slug = is_string( $value ) ? $value : '';
 					return Bulk_Field_Registry::SHIPPING_CLASS_BULK_NONE === $slug ? '' : $slug;
+				}
+				// Tax class (#392): the panel's Standard sentinel is '' on the wire.
+				if ( 'product_tax_class' === $field ) {
+					$slug = is_string( $value ) ? $value : '';
+					return Bulk_Field_Registry::TAX_CLASS_BULK_STANDARD === $slug ? '' : $slug;
 				}
 				return $value;
 
