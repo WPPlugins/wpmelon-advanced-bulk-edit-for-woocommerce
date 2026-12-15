@@ -311,6 +311,24 @@ class Admin {
 			// badge, read from the stored scan: no count runs on page load.
 			'initialScreen'     => 'health' === $initial_screen ? 'health' : 'grid',
 			'healthSummary'     => Services\Health_Scan_Service::score(),
+			// AI agents setting (#437): whether WordPress has the Abilities API and
+			// the MCP Adapter's state, for the Settings popover's lines. `editing`
+			// says whether agents can change products here (Pro sets it once its
+			// abilities exist, through wcabe_g2_js_config).
+			'agentAbilities'    => [
+				'apiAvailable' => function_exists( 'wp_register_ability' ),
+				'adapter'      => Abilities\Abilities_Registrar::adapter_state(),
+				// The last MCP server creation (#441): 'none', 'created' or 'failed'.
+				'server'       => Abilities\Abilities_Registrar::stored_server_state(),
+				'editing'      => false,
+			],
+			// Extra lines under the AI agents switch, in plain words (Pro: History off, B3).
+			'agentNotices'      => [],
+			// The feedback window's email field starts with the current user's email (#448).
+			// Opening the window makes no request, so it is published with the page.
+			'feedback'          => [
+				'email' => (string) wp_get_current_user()->user_email,
+			],
 		];
 
 		$config = apply_filters( 'wcabe_g2_js_config', $config );

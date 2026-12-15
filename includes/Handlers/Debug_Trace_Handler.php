@@ -106,6 +106,11 @@ class Debug_Trace_Handler {
 	 */
 	private function is_our_route( \WP_REST_Request $request ): bool {
 		$route = $request->get_route();
+		// Not our MCP server's route (#437): a `_trace` key in a JSON-RPC body
+		// would break strict MCP clients.
+		if ( 0 === strpos( $route, \WCABE_G2\Abilities\Abilities_Registrar::route() ) ) {
+			return false;
+		}
 		return strncmp( $route, '/wcabe/g2/', 10 ) === 0;
 	}
 }

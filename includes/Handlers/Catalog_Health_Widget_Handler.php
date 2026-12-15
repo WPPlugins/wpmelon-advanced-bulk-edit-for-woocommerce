@@ -165,9 +165,10 @@ class Catalog_Health_Widget_Handler {
 	 * with the score and its band; an extension's own score has its own line.
 	 *
 	 * @param array<int, array<string, mixed>> $checks
+	 * @param int                              $count  How many (the widget shows TOP; the get-catalog-health ability asks for its own, #438).
 	 * @return array<int, array<string, mixed>>
 	 */
-	public static function top_problems( array $checks ): array {
+	public static function top_problems( array $checks, int $count = self::TOP ): array {
 		$ranked = [];
 		foreach ( array_values( $checks ) as $order => $check ) {
 			$result = is_array( $check['result'] ?? null ) ? $check['result'] : [];
@@ -192,7 +193,7 @@ class Catalog_Health_Widget_Handler {
 			$ranked,
 			static fn( array $a, array $b ): int => [ $b['weight'], $a['order'] ] <=> [ $a['weight'], $b['order'] ]
 		);
-		return array_map( static fn( array $r ): array => $r['check'], array_slice( $ranked, 0, self::TOP ) );
+		return array_map( static fn( array $r ): array => $r['check'], array_slice( $ranked, 0, max( 0, $count ) ) );
 	}
 
 	/**

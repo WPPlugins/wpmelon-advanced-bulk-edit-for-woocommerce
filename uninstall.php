@@ -18,6 +18,28 @@ delete_option( 'wcabe_g2_settings' );                              // Settings_C
 delete_metadata( 'user', 0, 'wcabe_g2_user_settings', '', true );  // $delete_all = true deletes for all users.
 delete_metadata( 'user', 0, 'wcabe_g2_dismissed_notices', '', true ); // Notices_Controller::META_KEY.
 
+// The application passwords "Connect Claude" made (#456): once the plugin is gone
+// nothing keeps them to Bulk Edit's agent tools, so they are revoked. User meta,
+// so one pass covers a network. Passwords people made themselves stay.
+if ( class_exists( 'WP_Application_Passwords' ) ) {
+	$wcabe_g2_app_users = get_users(
+		[
+			'blog_id'  => 0,
+			'meta_key' => WP_Application_Passwords::USERMETA_KEY_APPLICATION_PASSWORDS, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+			'fields'      => 'ID',
+			'count_total' => false,
+		]
+	);
+	foreach ( $wcabe_g2_app_users as $wcabe_g2_app_user ) {
+		foreach ( WP_Application_Passwords::get_user_application_passwords( (int) $wcabe_g2_app_user ) as $wcabe_g2_app_password ) {
+			if ( '6f1d3c52-8e4b-4f8a-9b7e-2c5a0d9e4b13' === ( $wcabe_g2_app_password['app_id'] ?? '' ) ) { // Agent_Connection_Service::APP_ID.
+				WP_Application_Passwords::delete_application_password( (int) $wcabe_g2_app_user, $wcabe_g2_app_password['uuid'] );
+			}
+		}
+	}
+	unset( $wcabe_g2_app_users, $wcabe_g2_app_user, $wcabe_g2_app_password );
+}
+
 // Bulk-job tables (Bulk_Job_Schema) and their apply ticks, per site: each blog
 // has its own through $wpdb->prefix. Literal names, because the plugin is not
 // loaded here.
@@ -41,6 +63,12 @@ foreach ( $wcabe_g2_site_ids as $wcabe_g2_site_id ) {
 	// Catalog Health: the last scan and the muted checks (#368).
 	delete_option( 'wcabe_g2_health_scan' );                        // Health_Scan_Service::OPTION_SCAN.
 	delete_option( 'wcabe_g2_health_muted' );                       // Health_Scan_Service::OPTION_MUTED.
+	// AI agent call log (#437); the rate-limit transients expire on their own.
+	delete_option( 'wcabe_g2_agent_log' );                          // Agent_Log::OPTION_LOG.
+	delete_option( 'wcabe_g2_agent_reads' );                        // Agent_Log::OPTION_READS.
+	delete_option( 'wcabe_g2_agent_server' );                       // Abilities_Registrar::OPTION_SERVER_STATE.
+	// The review ask's state (#447): a reinstall asks again after three new saves.
+	delete_option( 'wcabe_g2_review_ask' );                         // Review_Ask_Service::OPTION.
 	if ( is_multisite() ) {
 		restore_current_blog();
 	}

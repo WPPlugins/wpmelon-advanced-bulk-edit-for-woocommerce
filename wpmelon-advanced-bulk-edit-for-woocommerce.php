@@ -3,7 +3,7 @@
  * Plugin Name: WPMelon Advanced Bulk Edit for WooCommerce
  * Plugin URI: https://wpmelon.com/bulk-edit/
  * Description: Excel-like bulk editing interface for WooCommerce products
- * Version: 1.7.0
+ * Version: 1.8.0
  * Author: WPMelon
  * Author URI: https://wpmelon.com/
  * Text Domain: wpmelon-advanced-bulk-edit-for-woocommerce
@@ -124,7 +124,7 @@ if ( defined( 'WCABE_G2_LOADED' ) ) {
 }
 define( 'WCABE_G2_LOADED', true );
 
-define( 'WCABE_G2_VERSION', '1.7.0' );
+define( 'WCABE_G2_VERSION', '1.8.0' );
 define( 'WCABE_G2_PLUGIN_FILE', __FILE__ );
 define( 'WCABE_G2_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'WCABE_G2_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
@@ -157,6 +157,12 @@ spl_autoload_register( function( $class ) {
 
 // Pro bootstrap (uncommented by build script in pro package).
 // require_once WCABE_G2_PLUGIN_DIR . 'pro/bootstrap-pro.php';
+
+// The Connect Claude password reaches only the MCP route, and only while AI agents
+// are on (#456). Hooked here, before plugins_loaded and outside the WooCommerce
+// check: with WooCommerce inactive, or an early wp_get_current_user(), the password
+// would otherwise sign in unrestricted.
+new \WCABE_G2\Handlers\Agent_Password_Scope_Handler();
 
 // Check WooCommerce is active.
 add_action( 'admin_notices', function() {

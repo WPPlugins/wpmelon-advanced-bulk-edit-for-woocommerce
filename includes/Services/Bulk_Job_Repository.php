@@ -518,29 +518,89 @@ class Bulk_Job_Repository {
 	}
 
 	/**
-	 * The uuids of this site's stopped jobs that can still be resumed: in one
-	 * of $statuses, reached apply, and stopped no more than $retention_days ago
-	 * (WITHIN_RETENTION), oldest first. Pro's Operation History keeps their
-	 * operations (#303). The `"apply":{` match (apply_key_like()) is not
-	 * confirmed by decoding: for protection a superset is the safe direction,
-	 * and a job that never reached apply has no operation to keep.
+	 * This site's stopped jobs that can still be resumed: in one of $statuses,
+	 * reached apply, and stopped no more than $retention_days ago
+	 * (WITHIN_RETENTION), oldest first, as uuid and stored request. Pro's
+	 * Operation History keeps their operations (#303). The `"apply":{` match
+	 * (apply_key_like()) is not confirmed by decoding: for protection a superset
+	 * is the safe direction, and a job that never reached apply has no operation
+	 * to keep. Bulk_Job_Service::resumable_uuids() leaves out a job whose resume
+	 * was closed (#440) only after decoding it, never by a narrowing match.
 	 *
 	 * @param string[] $statuses       The resumable statuses.
 	 * @param int      $retention_days Days a finished job is kept.
-	 * @return string[]
+	 * @return array<int, array{uuid: string, request_json: string}>
 	 * @throws \RuntimeException When the read fails.
 	 */
-	public function find_resumable_uuids( array $statuses, int $retention_days ): array {
+	public function find_resumable_jobs( array $statuses, int $retention_days ): array {
 		global $wpdb;
 		$table = Bulk_Job_Schema::jobs_table();
 		$in    = implode( ', ', array_fill( 0, count( $statuses ), '%s' ) );
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared -- custom table from Bulk_Job_Schema; WITHIN_RETENTION is a class constant (one %d), {$in} the placeholder chain built above.
-		$result = $wpdb->query( $wpdb->prepare( "SELECT uuid FROM {$table} WHERE status IN ( {$in} ) AND request_json LIKE %s AND " . self::WITHIN_RETENTION . ' ORDER BY id', array_merge( array_values( $statuses ), [ self::apply_key_like(), $retention_days ] ) ) );
+		$result = $wpdb->query( $wpdb->prepare( "SELECT uuid, request_json FROM {$table} WHERE status IN ( {$in} ) AND request_json LIKE %s AND " . self::WITHIN_RETENTION . ' ORDER BY id', array_merge( array_values( $statuses ), [ self::apply_key_like(), $retention_days ] ) ) );
 		if ( false === $result ) {
 			throw new \RuntimeException( 'Could not read the resumable bulk jobs: ' . $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- job error text: stored, sent as REST JSON, rendered as React text (see the class docblock).
 		}
-		return array_values( array_map( static fn( $row ): string => (string) $row->uuid, (array) $wpdb->last_result ) );
+		return array_values(
+			array_map(
+				static fn( $row ): array => [
+					'uuid'         => (string) $row->uuid,
+					'request_json' => (string) $row->request_json,
+				],
+				(array) $wpdb->last_result
+			)
+		);
+	}
+
+	/**
+	 * The site's newest stopped jobs that reached apply, not dismissed, within
+	 * the resume window (WITHIN_RETENTION), whoever owns them, newest stopped
+	 * first (#440): current() offers the first one a manager may resume as their
+	 * notice. The `"apply":{` match narrows in SQL; the caller decodes
+	 * `request_json` to confirm.
+	 *
+	 * @param string[] $statuses       The resumable statuses.
+	 * @param int      $retention_days Days a finished job is kept.
+	 * @param int      $limit          Rows to read.
+	 * @return array<int, array<string, mixed>> Jobs as find_by_uuid() reads them.
+	 * @throws \RuntimeException When the read fails.
+	 */
+	public function find_latest_stopped_applied( array $statuses, int $retention_days, int $limit ): array {
+		global $wpdb;
+		$table = Bulk_Job_Schema::jobs_table();
+		$in    = implode( ', ', array_fill( 0, count( $statuses ), '%s' ) );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- custom table from Bulk_Job_Schema; JOB_COLUMNS and WITHIN_RETENTION are class constants, {$in} the placeholder chain built above.
+		$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT ' . self::JOB_COLUMNS . " FROM {$table} WHERE status IN ( {$in} ) AND acknowledged_at IS NULL AND request_json LIKE %s AND " . self::WITHIN_RETENTION . ' ORDER BY finished_at DESC, id DESC LIMIT %d', array_merge( array_values( $statuses ), [ self::apply_key_like(), $retention_days, max( 1, $limit ) ] ) ), ARRAY_A );
+		if ( ! is_array( $rows ) || ( empty( $rows ) && '' !== $wpdb->last_error ) ) {
+			throw new \RuntimeException( 'Could not read the stopped bulk jobs: ' . $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- job error text: stored, sent as REST JSON, rendered as React text (see the class docblock).
+		}
+		return $rows;
+	}
+
+	/**
+	 * Close a stopped job's resume (#440): write its request with
+	 * `apply.closed` set, only while it is still in $status with the request
+	 * the caller read. The caller holds the apply lock.
+	 *
+	 * @param int    $id          Job id.
+	 * @param string $status      The status read.
+	 * @param string $old_request The request_json read.
+	 * @param string $new_request The request_json to write.
+	 * @return bool Whether the row changed.
+	 * @throws \RuntimeException When the statement fails.
+	 */
+	public function close_resume( int $id, string $status, string $old_request, string $new_request ): bool {
+		global $wpdb;
+		$table = Bulk_Job_Schema::jobs_table();
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- custom table from Bulk_Job_Schema.
+		$result = $wpdb->query( $wpdb->prepare( "UPDATE {$table} SET request_json = %s, updated_at = UTC_TIMESTAMP() WHERE id = %d AND status = %s AND request_json = %s", $new_request, $id, $status, $old_request ) );
+		if ( false === $result ) {
+			throw new \RuntimeException( "Could not close the bulk job's resume: " . $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- job error text: stored, sent as REST JSON, rendered as React text (see the class docblock).
+		}
+		return 1 === $result;
 	}
 
 	/**
@@ -668,24 +728,32 @@ class Bulk_Job_Repository {
 	 * (WITHIN_RETENTION, #303): past it, nothing protects the job's History
 	 * operation any more.
 	 *
-	 * @param int      $id             Job id.
-	 * @param string   $queued         The queued status.
-	 * @param string[] $from           The resumable statuses.
-	 * @param int      $retention_days Days a finished job is kept.
+	 * @param int         $id             Job id.
+	 * @param string      $queued         The queued status.
+	 * @param string[]    $from           The resumable statuses.
+	 * @param int         $retention_days Days a finished job is kept.
+	 * @param string|null $request_json   The request the caller read: re-arm only while it is
+	 *                                    unchanged, so a resume closed since (#440) is refused
+	 *                                    even where the apply lock is unavailable.
 	 * @return bool Whether the job was re-armed.
 	 * @throws \RuntimeException When the statement fails.
 	 */
-	public function resume( int $id, string $queued, array $from, int $retention_days ): bool {
+	public function resume( int $id, string $queued, array $from, int $retention_days, ?string $request_json = null ): bool {
 		global $wpdb;
-		$table = Bulk_Job_Schema::jobs_table();
-		$in    = implode( ', ', array_fill( 0, count( $from ), '%s' ) );
+		$table   = Bulk_Job_Schema::jobs_table();
+		$in      = implode( ', ', array_fill( 0, count( $from ), '%s' ) );
+		$request = null === $request_json ? '' : ' AND request_json = %s';
+		$args    = array_merge( [ $queued, $id ], array_values( $from ), [ $retention_days ] );
+		if ( null !== $request_json ) {
+			$args[] = $request_json;
+		}
 
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,PluginCheck.Security.DirectDB.UnescapedDBParameter -- custom table from Bulk_Job_Schema; WITHIN_RETENTION is a class constant (one %d), {$in} the placeholder chain built above.
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,PluginCheck.Security.DirectDB.UnescapedDBParameter -- custom table from Bulk_Job_Schema; WITHIN_RETENTION is a class constant (one %d), {$in} the placeholder chain built above, {$request} a fixed fragment.
 		$result = $wpdb->query(
 			$wpdb->prepare(
 				"UPDATE {$table} SET status = %s, error_message = NULL, finished_at = NULL, acknowledged_at = NULL, updated_at = UTC_TIMESTAMP(), lease_token = NULL, lease_expires_at = NULL
-				WHERE id = %d AND status IN ( {$in} ) AND " . self::WITHIN_RETENTION,
-				array_merge( [ $queued, $id ], array_values( $from ), [ $retention_days ] )
+				WHERE id = %d AND status IN ( {$in} ) AND " . self::WITHIN_RETENTION . $request,
+				$args
 			)
 		);
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,PluginCheck.Security.DirectDB.UnescapedDBParameter

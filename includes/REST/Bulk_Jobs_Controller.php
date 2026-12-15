@@ -10,6 +10,7 @@ namespace WCABE_G2\REST;
 use WCABE_G2\Helpers\Permission_Helper;
 use WCABE_G2\Helpers\Product_Helper;
 use WCABE_G2\Services\Bulk_Job_Service;
+use WCABE_G2\Services\Review_Ask_Service;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -157,6 +158,10 @@ class Bulk_Jobs_Controller extends \WP_REST_Controller {
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function create_job( \WP_REST_Request $request ) {
+		$locked = Settings_Controller::screen_only_error();
+		if ( null !== $locked ) {
+			return $locked;
+		}
 		$this->raise_resource_limits();
 
 		$direction   = $request->get_param( Products_Controller::SORT_DIR_PARAM );
@@ -201,6 +206,10 @@ class Bulk_Jobs_Controller extends \WP_REST_Controller {
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function simulate_job( \WP_REST_Request $request ) {
+		$locked = Settings_Controller::screen_only_error();
+		if ( null !== $locked ) {
+			return $locked;
+		}
 		$this->raise_resource_limits();
 		return rest_ensure_response( $this->service()->simulate( (string) $request['id'], get_current_user_id() ) );
 	}
@@ -214,9 +223,18 @@ class Bulk_Jobs_Controller extends \WP_REST_Controller {
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function apply_job( \WP_REST_Request $request ) {
+		$locked = Settings_Controller::screen_only_error();
+		if ( null !== $locked ) {
+			return $locked;
+		}
 		$this->raise_resource_limits();
+		// Before the apply, which kicks WP-Cron: a tick may finish a small job
+		// before this request returns, and the review ask counts it then (#447).
+		$review_ask = new Review_Ask_Service();
+		$review_ask->watch_job( (string) $request['id'] );
 		$result = $this->service()->apply( (string) $request['id'], get_current_user_id() );
 		if ( is_wp_error( $result ) ) {
+			$review_ask->unwatch_job( (string) $request['id'] );
 			return $result;
 		}
 		$this->kick_cron();
@@ -231,6 +249,10 @@ class Bulk_Jobs_Controller extends \WP_REST_Controller {
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function run_job( \WP_REST_Request $request ) {
+		$locked = Settings_Controller::screen_only_error();
+		if ( null !== $locked ) {
+			return $locked;
+		}
 		$this->raise_resource_limits();
 		return rest_ensure_response( $this->service()->run( (string) $request['id'], get_current_user_id() ) );
 	}
@@ -246,19 +268,24 @@ class Bulk_Jobs_Controller extends \WP_REST_Controller {
 	}
 
 	/**
-	 * `POST bulk-jobs/{id}/resume`: re-arm a failed or cancelled apply (owner
-	 * only), within 7 days of it stopping (#303).
+	 * `POST bulk-jobs/{id}/resume`: re-arm a failed or cancelled apply (the
+	 * owner, or any manager when `wcabe_g2_bulk_job_resume_any_time` allows
+	 * it, #440), within 7 days of it stopping (#303).
 	 *
 	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public function resume_job( \WP_REST_Request $request ) {
+		$locked = Settings_Controller::screen_only_error();
+		if ( null !== $locked ) {
+			return $locked;
+		}
 		return rest_ensure_response( $this->service()->resume( (string) $request['id'], get_current_user_id() ) );
 	}
 
 	/**
 	 * `POST bulk-jobs/{id}/acknowledge`: dismiss a finished job's completion
-	 * notice (owner only).
+	 * notice (the owner, or a manager who may resume the stopped job, #440).
 	 *
 	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response|\WP_Error

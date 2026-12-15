@@ -208,6 +208,53 @@ class Health_Check_Registry {
 	}
 
 	/**
+	 * The rows of a bulk-job operation list that need the user's value because a
+	 * check's fix lists them in `input_required` (#437, design §8): an empty value
+	 * there is itself a valid operation (an empty Set clears, an empty term list
+	 * removes every term), so the agent abilities refuse it on the server. The
+	 * Bulk Edit panel enforces the same rule for people (utils/input-required.ts).
+	 *
+	 * Stricter than the panel, which follows the prefilled row by its id: the
+	 * server has no row ids, so EVERY row with a required (field, operation)
+	 * pair needs a value while the job is filtered by that check. A row moved to
+	 * another field or operation is free, as in the panel.
+	 *
+	 * @param string            $check      The check id (the job's `health_check` filter).
+	 * @param array<int, mixed> $operations Bulk-job wire operations, as a list.
+	 * @return array<int, string> Message per operation index; empty when nothing is missing.
+	 */
+	public static function input_required_errors( string $check, array $operations ): array {
+		$fix = self::fix_for( $check );
+		if ( null === $fix || empty( $fix['input_required'] ) || ! is_array( $fix['operations'] ?? null ) ) {
+			return [];
+		}
+
+		$required = [];
+		foreach ( (array) $fix['input_required'] as $index ) {
+			$row = $fix['operations'][ $index ] ?? null;
+			if ( is_array( $row ) && isset( $row['field'], $row['operation'] ) ) {
+				$required[] = $row['field'] . '|' . $row['operation'];
+			}
+		}
+
+		$errors = [];
+		foreach ( array_values( $operations ) as $i => $operation ) {
+			if ( ! is_array( $operation ) || ! in_array( ( $operation['field'] ?? '' ) . '|' . ( $operation['operation'] ?? '' ), $required, true ) ) {
+				continue;
+			}
+			$value = $operation['value'] ?? null;
+			if ( is_array( $value ) ) {
+				if ( [] === $value ) {
+					$errors[ $i ] = __( 'Select at least one value', 'wpmelon-advanced-bulk-edit-for-woocommerce' );
+				}
+			} elseif ( null === $value || ( is_string( $value ) && '' === trim( $value ) ) ) {
+				$errors[ $i ] = __( 'Enter a value', 'wpmelon-advanced-bulk-edit-for-woocommerce' );
+			}
+		}
+		return $errors;
+	}
+
+	/**
 	 * Shape check for one fix.
 	 *
 	 * @param mixed                   $fix       The fix.

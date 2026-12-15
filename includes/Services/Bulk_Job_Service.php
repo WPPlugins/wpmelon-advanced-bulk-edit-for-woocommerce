@@ -78,6 +78,14 @@ class Bulk_Job_Service {
 	public const STATE_DRIFTED   = 'drifted';
 	public const STATE_FAILED    = 'failed';
 
+	/**
+	 * Totals keys (#453): rows the preview expects WooCommerce to empty the sale
+	 * price of (a lower regular price), and the rows whose sale price the apply
+	 * did empty.
+	 */
+	public const TOTAL_SALE_DROP    = 'sale_price_removed';
+	public const TOTAL_SALE_DROPPED = 'sale_price_removed_applied';
+
 	/** Every item state. */
 	public const ITEM_STATES = [ self::STATE_CHANGE, self::STATE_UNCHANGED, self::STATE_SKIPPED, self::STATE_INVALID, self::STATE_APPLYING, self::STATE_APPLIED, self::STATE_DRIFTED, self::STATE_FAILED ];
 
@@ -145,6 +153,13 @@ class Bulk_Job_Service {
 	 * @var array<int, \WC_Product>
 	 */
 	private $captured = [];
+
+	/**
+	 * Whether the row simulate_row() just classified will lose its sale price (#453).
+	 *
+	 * @var bool
+	 */
+	private $sale_drop = false;
 
 	/**
 	 * Every claim token the current apply step issued, so a step that throws
@@ -448,6 +463,17 @@ class Bulk_Job_Service {
 					}
 					break;
 				}
+				// No notice of their own: a stopped job someone else owns that this
+				// user may resume (#440, e.g. an AI agent's job) is theirs to see.
+				// Only an extension can allow that, so without one there is no read.
+				if ( null === $current['notice'] && has_filter( 'wcabe_g2_bulk_job_resume_any_time' ) ) {
+					foreach ( $this->repository->find_latest_stopped_applied( self::RESUMABLE_STATUSES, self::FINISHED_RETENTION_DAYS, self::NOTICE_CANDIDATES ) as $job ) {
+						if ( (int) $job['user_id'] !== $user_id && self::may_resume( $job, $user_id ) ) {
+							$current['notice'] = $this->status_payload( $job );
+							break;
+						}
+					}
+				}
 			}
 		} catch ( \RuntimeException $e ) {
 			return [
@@ -485,6 +511,8 @@ class Bulk_Job_Service {
 	 * so a resumed job keeps recording into the operation its earlier steps
 	 * wrote. The window is the one resume() enforces and the complement of the
 	 * cleanup's (Bulk_Job_Repository::WITHIN_RETENTION): keep the three in step.
+	 * A job whose resume was closed (an AI agent undid it, #440) is left out,
+	 * decided by decoding its request: a row that cannot be decoded stays in.
 	 *
 	 * @return string[]|null The uuids; [] when the tables were never installed;
 	 *                       null when they cannot be read (protection unverifiable).
@@ -494,15 +522,32 @@ class Bulk_Job_Service {
 			return [];
 		}
 		try {
-			return ( new Bulk_Job_Repository() )->find_resumable_uuids( self::RESUMABLE_STATUSES, self::FINISHED_RETENTION_DAYS );
+			$uuids = [];
+			foreach ( ( new Bulk_Job_Repository() )->find_resumable_jobs( self::RESUMABLE_STATUSES, self::FINISHED_RETENTION_DAYS ) as $row ) {
+				if ( ! self::is_resume_closed( self::decode( $row['request_json'] ) ) ) {
+					$uuids[] = $row['uuid'];
+				}
+			}
+			return $uuids;
 		} catch ( \Throwable $e ) {
 			return null;
 		}
 	}
 
 	/**
-	 * Dismiss a finished job's completion notice (#298). Owner only; a job
-	 * still in progress is refused. Dismissing twice is not an error.
+	 * Whether a job's resume was closed (#440): `request.apply.closed` set.
+	 *
+	 * @param array<string, mixed> $request The job's stored request, decoded.
+	 * @return bool
+	 */
+	private static function is_resume_closed( array $request ): bool {
+		return is_array( $request['apply'] ?? null ) && ! empty( $request['apply']['closed'] );
+	}
+
+	/**
+	 * Dismiss a finished job's completion notice (#298). The owner, or a
+	 * manager who may resume the stopped job (may_resume(), #440); a job still
+	 * in progress is refused. Dismissing twice is not an error.
 	 *
 	 * @param string $uuid    Job uuid.
 	 * @param int    $user_id The caller.
@@ -523,7 +568,8 @@ class Bulk_Job_Service {
 		if ( null === $job ) {
 			return self::not_found();
 		}
-		if ( (int) $job['user_id'] !== $user_id ) {
+		// Whoever may resume a stopped job may dismiss its notice (#440).
+		if ( (int) $job['user_id'] !== $user_id && ! self::may_resume( $job, $user_id ) ) {
 			return self::forbidden();
 		}
 		if ( ! in_array( $job['status'], self::FINISHED_STATUSES, true ) ) {
@@ -531,7 +577,7 @@ class Bulk_Job_Service {
 		}
 
 		try {
-			$this->repository->acknowledge( (int) $job['id'], $user_id, self::FINISHED_STATUSES );
+			$this->repository->acknowledge( (int) $job['id'], (int) $job['user_id'], self::FINISHED_STATUSES );
 		} catch ( \RuntimeException $e ) {
 			return self::storage_error( $e );
 		}
@@ -624,6 +670,23 @@ class Bulk_Job_Service {
 				__( 'Nothing in this preview changes a product.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
 				[ 'status' => 409 ]
 			);
+		}
+
+		/**
+		 * Filters whether a ready preview may start applying (#439). Return a
+		 * WP_Error to refuse; the apply route sends it as is. Runs on every
+		 * channel that starts an apply, before anything is written: Pro refuses
+		 * an agent's preview here once its token expired or while Operation
+		 * History recording is off. The job context fires later, inside the
+		 * apply, so it cannot tell a start from a simulate step.
+		 *
+		 * @param \WP_Error|null       $refusal     Null to allow.
+		 * @param array<string, mixed> $job_context The job's request, with `context` and `uuid`.
+		 * @param int                  $user_id     The caller.
+		 */
+		$refusal = apply_filters( 'wcabe_g2_bulk_job_before_apply', null, self::job_context( $job ), $user_id );
+		if ( is_wp_error( $refusal ) ) {
+			return $refusal;
 		}
 
 		$token = self::new_token();
@@ -761,7 +824,7 @@ class Bulk_Job_Service {
 		}
 
 		$is_owner = (int) $job['user_id'] === $user_id;
-		$idle     = $is_owner ? null : self::idle_cancel_after();
+		$idle     = $is_owner || self::cancel_any_time( $job, $user_id ) ? null : self::idle_cancel_after();
 		$changed  = $this->repository->cancel( (int) $job['id'], self::ACTIVE_STATUSES, self::STATUS_CANCELLING, self::STATUS_CANCELLED, $idle );
 		$current  = $this->repository->find_by_uuid( $uuid ) ?? $job;
 
@@ -790,6 +853,128 @@ class Bulk_Job_Service {
 	}
 
 	/**
+	 * Whether any manager may cancel this job at once, without the idle wait.
+	 *
+	 * @param array<string, mixed> $job     The job.
+	 * @param int                  $user_id The caller.
+	 * @return bool
+	 */
+	private static function cancel_any_time( array $job, int $user_id ): bool {
+		/**
+		 * Filters whether any manager may cancel this job at once, without the
+		 * idle wait a non-owner otherwise has (#439). Pro allows it for a job an
+		 * AI agent previewed: with a dedicated agent user, the store owner would
+		 * otherwise wait until the job sat idle. The status payload's
+		 * `cancel_any_time` reads the same answer, so the banner offers Cancel.
+		 *
+		 * @param bool                 $any_time    False by default.
+		 * @param array<string, mixed> $job_context The job's request, with `context` and `uuid`.
+		 * @param int                  $user_id     The caller.
+		 */
+		return true === apply_filters( 'wcabe_g2_bulk_job_cancel_any_time', false, self::job_context( $job ), $user_id );
+	}
+
+	/**
+	 * Whether any manager, not only the owner, may resume this job.
+	 *
+	 * @param array<string, mixed> $job     The job.
+	 * @param int                  $user_id The caller.
+	 * @return bool
+	 */
+	private static function resume_any_time( array $job, int $user_id ): bool {
+		/**
+		 * Filters whether any manager may resume this stopped job, not only the
+		 * user who started it (#440). Pro allows it for a job an AI agent
+		 * previewed: with a dedicated agent user, the store owner could otherwise
+		 * never resume it. The status payload's `resume_any_time` reads the same
+		 * answer, so the screen offers Resume; such a manager may also dismiss
+		 * the job's notice. `wcabe_g2_bulk_job_before_resume` still applies.
+		 *
+		 * @param bool                 $any_time    False by default.
+		 * @param array<string, mixed> $job_context The job's request, with `context` and `uuid`.
+		 * @param int                  $user_id     The caller.
+		 */
+		return true === apply_filters( 'wcabe_g2_bulk_job_resume_any_time', false, self::job_context( $job ), $user_id );
+	}
+
+	/**
+	 * Whether this user may resume this job now, as far as its state and
+	 * owner tell (resume() also asks `wcabe_g2_bulk_job_before_resume` and the
+	 * resume window): stopped after reaching apply, its resume not closed, and
+	 * the owner or allowed by `wcabe_g2_bulk_job_resume_any_time`.
+	 *
+	 * @param array<string, mixed> $job     The job.
+	 * @param int                  $user_id The caller.
+	 * @return bool
+	 */
+	private static function may_resume( array $job, int $user_id ): bool {
+		if ( ! in_array( $job['status'], self::RESUMABLE_STATUSES, true ) ) {
+			return false;
+		}
+		$request = self::decode( (string) $job['request_json'] );
+		if ( empty( $request['apply'] ) || self::is_resume_closed( $request ) ) {
+			return false;
+		}
+		return (int) $job['user_id'] === $user_id || self::resume_any_time( $job, $user_id );
+	}
+
+	/**
+	 * Close a stopped job's resume for good (#440, design §6.8 step 2): an AI
+	 * agent's undo of the job's History operation calls it before restoring,
+	 * so a later resume cannot write new rows into the undone operation.
+	 * Writes `request.apply.closed` under the apply lock (resume() checks it
+	 * under the same lock); resume() then refuses the job and
+	 * resumable_uuids() leaves it out. Nothing to close for a job that is done,
+	 * never reached apply, or no longer exists.
+	 *
+	 * @param string $uuid    Job uuid.
+	 * @param int    $user_id The user closing it.
+	 * @return bool|\WP_Error True when the job can no longer be resumed; a 409
+	 *                        while it is applying (or another apply is starting),
+	 *                        a 500 when the write fails.
+	 */
+	public function close_resume( string $uuid, int $user_id ) {
+		$locked = $this->repository->acquire_apply_lock();
+		if ( false === $locked ) {
+			return self::lock_busy();
+		}
+		try {
+			$job = $this->repository->find_by_uuid( $uuid );
+			if ( null === $job ) {
+				return true;
+			}
+			if ( in_array( $job['status'], self::ACTIVE_STATUSES, true ) ) {
+				return $this->state_error( $job );
+			}
+			$request = self::decode( (string) $job['request_json'] );
+			if ( ! in_array( $job['status'], self::RESUMABLE_STATUSES, true ) || empty( $request['apply'] ) || self::is_resume_closed( $request ) ) {
+				return true;
+			}
+
+			$request['apply']['closed'] = [
+				'at' => gmdate( 'Y-m-d\TH:i:s\Z' ),
+				'by' => $user_id,
+			];
+			if ( $this->repository->close_resume( (int) $job['id'], (string) $job['status'], (string) $job['request_json'], self::encode( $request ) ) ) {
+				return true;
+			}
+			// Nothing else moves a stopped job under the apply lock, but the lock is
+			// best effort where GET_LOCK() is missing: say what happened instead.
+			$current = $this->repository->find_by_uuid( $uuid );
+			if ( null === $current || self::is_resume_closed( self::decode( (string) $current['request_json'] ) ) ) {
+				return true;
+			}
+			return $this->state_error( $current );
+		} catch ( \RuntimeException $e ) {
+			return self::storage_error( $e );
+		} finally {
+			if ( true === $locked ) {
+				$this->repository->release_apply_lock();
+			}
+		}
+	}
+
+	/**
 	 * Seconds without a step after which any manager may cancel a job
 	 * (`wcabe_g2_bulk_job_idle_cancel_after`, design §10).
 	 */
@@ -798,13 +983,18 @@ class Bulk_Job_Service {
 	}
 
 	/**
-	 * Re-arm a failed or cancelled apply (design §10). Owner only. A job that
-	 * never reached apply (its scan or its term creation failed) is refused:
-	 * preview it again. So is one that stopped more than FINISHED_RETENTION_DAYS
-	 * ago (#303): Pro's Operation History protects a stopped job's operation only
-	 * that long (resumable_uuids()), and cleanup may delete the job after it.
-	 * The cursor stays; the items left `change` are checked as they come, and
-	 * those left `applying` are settled. Drifted items are not retried.
+	 * Re-arm a failed or cancelled apply (design §10). The owner, or any
+	 * manager when `wcabe_g2_bulk_job_resume_any_time` allows it (#440: Pro, an
+	 * AI agent's job); `wcabe_g2_bulk_job_before_resume` may still refuse. A job
+	 * that never reached apply (its scan or its term creation failed) is
+	 * refused: preview it again. So is one that stopped more than
+	 * FINISHED_RETENTION_DAYS ago (#303): Pro's Operation History protects a
+	 * stopped job's operation only that long (resumable_uuids()), and cleanup
+	 * may delete the job after it. So is one whose resume was closed
+	 * (close_resume(), #440), checked again under the apply lock, which
+	 * close_resume() takes too. The cursor stays; the items left `change` are
+	 * checked as they come, and those left `applying` are settled. Drifted
+	 * items are not retried. The WP-Cron tick carries the job on as its owner.
 	 *
 	 * @param string $uuid    Job uuid.
 	 * @param int    $user_id The caller.
@@ -815,12 +1005,31 @@ class Bulk_Job_Service {
 		if ( null === $job ) {
 			return self::not_found();
 		}
-		if ( (int) $job['user_id'] !== $user_id ) {
+		if ( (int) $job['user_id'] !== $user_id && ! self::resume_any_time( $job, $user_id ) ) {
 			return self::forbidden();
 		}
 		$request = self::decode( (string) $job['request_json'] );
 		if ( ! in_array( $job['status'], self::RESUMABLE_STATUSES, true ) || empty( $request['apply'] ) ) {
 			return $this->state_error( $job );
+		}
+		if ( self::is_resume_closed( $request ) ) {
+			return $this->resume_closed( $job );
+		}
+
+		/**
+		 * Filters whether a stopped apply may be resumed now (#440). Return a
+		 * WP_Error to refuse; the resume route sends it as is. Runs for the owner
+		 * and for any other manager, before anything is written: Pro refuses an
+		 * AI agent's job while Operation History recording is off, so it is not
+		 * re-armed only to fail at its first step.
+		 *
+		 * @param \WP_Error|null       $refusal     Null to allow.
+		 * @param array<string, mixed> $job_context The job's request, with `context` and `uuid`.
+		 * @param int                  $user_id     The caller.
+		 */
+		$refusal = apply_filters( 'wcabe_g2_bulk_job_before_resume', null, self::job_context( $job ), $user_id );
+		if ( is_wp_error( $refusal ) ) {
+			return $refusal;
 		}
 
 		$locked = $this->repository->acquire_apply_lock();
@@ -828,14 +1037,23 @@ class Bulk_Job_Service {
 			return self::lock_busy();
 		}
 		try {
+			// An agent's undo may have closed the resume since the read above.
+			$job = $this->repository->find_by_uuid( $uuid ) ?? $job;
+			if ( self::is_resume_closed( self::decode( (string) $job['request_json'] ) ) ) {
+				return $this->resume_closed( $job );
+			}
 			$active = $this->active_job( (int) $job['id'] );
 			if ( null !== $active ) {
 				return $this->running_error( $active );
 			}
-			if ( ! $this->repository->resume( (int) $job['id'], self::STATUS_QUEUED, self::RESUMABLE_STATUSES, self::FINISHED_RETENTION_DAYS ) ) {
+			if ( ! $this->repository->resume( (int) $job['id'], self::STATUS_QUEUED, self::RESUMABLE_STATUSES, self::FINISHED_RETENTION_DAYS, (string) $job['request_json'] ) ) {
 				// Under the apply lock nothing else moves a stopped job, so one
-				// still stopped (or deleted by cleanup) was refused by the window.
+				// still stopped (or deleted by cleanup) was refused by the window —
+				// or, where the lock is unavailable, closed meanwhile.
 				$current = $this->repository->find_by_uuid( $uuid );
+				if ( null !== $current && self::is_resume_closed( self::decode( (string) $current['request_json'] ) ) ) {
+					return $this->resume_closed( $current );
+				}
 				if ( null === $current || in_array( $current['status'], self::RESUMABLE_STATUSES, true ) ) {
 					return $this->resume_expired( $current ?? $job );
 				}
@@ -1031,6 +1249,9 @@ class Bulk_Job_Service {
 							$item   = $this->simulate_row( $engine, $row, $operations, $seq, $job_context, $detail, $member );
 							++$totals[ $item['state'] ];
 							++$totals['scanned'];
+							if ( $this->sale_drop ) {
+								$totals[ self::TOTAL_SALE_DROP ] = (int) ( $totals[ self::TOTAL_SALE_DROP ] ?? 0 ) + 1;
+							}
 							$items[] = $item;
 							++$seq;
 						}
@@ -1123,6 +1344,7 @@ class Bulk_Job_Service {
 	 * @return array<string, mixed> The item.
 	 */
 	private function simulate_row( Bulk_Engine $engine, array $row, array $operations, int $seq, array $job_context, array &$detail, ?bool $member = null ): array {
+		$this->sale_drop = false;
 		// Every row is computed, member or not: a row context sees the family as apply replays it.
 		$result     = $engine->compute_row( $row, $operations, $seq );
 		$product_id = (int) ( $row['id'] ?? 0 );
@@ -1142,6 +1364,11 @@ class Bulk_Job_Service {
 		}
 
 		$is_change = self::STATE_CHANGE === $state;
+		if ( $is_change ) {
+			// #453: counted for the preview ("N products will lose their sale price").
+			$product         = $this->captured[ $product_id ] ?? wc_get_product( $product_id );
+			$this->sale_drop = $product instanceof \WC_Product && Product_Service::woocommerce_drops_sale_price( $product, $changes );
+		}
 		$item      = [
 			'seq'         => $seq,
 			'product_id'  => $product_id,
@@ -1596,7 +1823,16 @@ class Bulk_Job_Service {
 						static fn( $warning ): array => self::message( '', (string) $warning ),
 						is_array( $result['warnings'] ?? null ) ? $result['warnings'] : []
 					);
-					$this->finish( $job_id, $seq, $held[ $seq ], self::STATE_APPLIED, $messages, $totals );
+					$sale_dropped = ! empty( $result['sale_price_removed'] );
+					if ( $sale_dropped ) {
+						$messages[] = self::message( 'sale_price', __( 'WooCommerce removed the sale price: the new regular price is not above it.', 'wpmelon-advanced-bulk-edit-for-woocommerce' ) );
+					}
+					// #453: counted only once the item's outcome is recorded (a step that loses
+					// its claim records nothing). At least this many: a step that dies after the
+					// save leaves the item to settlement, which does not save again.
+					if ( $this->finish( $job_id, $seq, $held[ $seq ], self::STATE_APPLIED, $messages, $totals ) && $sale_dropped ) {
+						$totals[ self::TOTAL_SALE_DROPPED ] = (int) ( $totals[ self::TOTAL_SALE_DROPPED ] ?? 0 ) + 1;
+					}
 				} else {
 					$messages = [];
 					foreach ( (array) ( $result['errors'] ?? [] ) as $error ) {
@@ -1779,10 +2015,12 @@ class Bulk_Job_Service {
 	 * @param array  $messages Messages.
 	 * @param array  $totals   Totals, updated in place.
 	 */
-	private function finish( int $job_id, int $seq, string $token, string $state, array $messages, array &$totals ): void {
+	private function finish( int $job_id, int $seq, string $token, string $state, array $messages, array &$totals ): bool {
 		if ( $this->repository->finish_item( $job_id, $seq, $token, $state, empty( $messages ) ? null : self::encode( $messages ) ) ) {
 			$totals[ $state ] = (int) ( $totals[ $state ] ?? 0 ) + 1;
+			return true;
 		}
+		return false;
 	}
 
 	/**
@@ -1861,8 +2099,6 @@ class Bulk_Job_Service {
 	 * @param array<string, mixed> $job The job.
 	 */
 	private function enter_job_context( array $job ): void {
-		$request = self::decode( (string) $job['request_json'] );
-
 		/**
 		 * Fires before a bulk job does work: at the start of every simulate
 		 * request, of apply, and of every apply step (the tab's, an agent's or
@@ -1873,7 +2109,18 @@ class Bulk_Job_Service {
 		 *
 		 * @param array<string, mixed> $job_context The job's request, with `context` and `uuid`.
 		 */
-		do_action( 'wcabe_g2_bulk_job_context', array_merge( $request, [ 'uuid' => (string) $job['uuid'] ] ) );
+		do_action( 'wcabe_g2_bulk_job_context', self::job_context( $job ) );
+	}
+
+	/**
+	 * A job's request with its stored `context` and its `uuid`: what the job
+	 * hooks pass their listeners.
+	 *
+	 * @param array<string, mixed> $job The job.
+	 * @return array<string, mixed>
+	 */
+	private static function job_context( array $job ): array {
+		return array_merge( self::decode( (string) $job['request_json'] ), [ 'uuid' => (string) $job['uuid'] ] );
 	}
 
 	/**
@@ -2081,6 +2328,25 @@ class Bulk_Job_Service {
 	}
 
 	/**
+	 * 409 for a stopped job whose resume was closed (#440): an AI agent undid
+	 * its changes, so resuming would write into an undone History operation.
+	 *
+	 * @param array<string, mixed> $job The job.
+	 * @return \WP_Error
+	 */
+	private function resume_closed( array $job ): \WP_Error {
+		return new \WP_Error(
+			'wcabe_g2_bulk_job_resume_closed',
+			__( "This bulk edit was undone, so it can't be resumed. Run a new preview to change the products again.", 'wpmelon-advanced-bulk-edit-for-woocommerce' ),
+			[
+				'status'     => 409,
+				'job_status' => (string) $job['status'],
+				'job'        => $this->status_payload( $job ),
+			]
+		);
+	}
+
+	/**
 	 * 409 while another apply runs on the site, with whose it is and how far
 	 * it got, so the refusal can say why.
 	 *
@@ -2158,6 +2424,12 @@ class Bulk_Job_Service {
 			// Seconds without a step (or a write, before the first), on the
 			// database's clock: the base of the idle cancel (#298).
 			'idle_seconds'       => (int) ( $job['idle_seconds'] ?? 0 ),
+			// Whether this reader may cancel the apply without the idle wait (#439).
+			'cancel_any_time'    => in_array( $job['status'], self::ACTIVE_STATUSES, true ) && self::cancel_any_time( $job, get_current_user_id() ),
+			// Whether this reader may resume (and dismiss) the stopped apply without
+			// being its owner (#440), and whether its resume was closed by an undo.
+			'resume_any_time'    => in_array( $job['status'], self::RESUMABLE_STATUSES, true ) && self::may_resume( $job, get_current_user_id() ) && self::resume_any_time( $job, get_current_user_id() ),
+			'resume_closed'      => $applying && self::is_resume_closed( $request ),
 		];
 		if ( $busy ) {
 			$payload['busy'] = true;
@@ -2224,7 +2496,7 @@ class Bulk_Job_Service {
 	 *
 	 * @return array<string, string> Field => taxonomy.
 	 */
-	private static function term_field_taxonomies(): array {
+	public static function term_field_taxonomies(): array {
 		/**
 		 * Filters the term-list bulk fields whose new terms a bulk job creates
 		 * once, before its first step, and reports in its preview. Each new
@@ -2414,6 +2686,7 @@ class Bulk_Job_Service {
 	 * @return array<string, int>
 	 */
 	private static function empty_totals(): array {
+		// The #453 keys (TOTAL_SALE_DROP / TOTAL_SALE_DROPPED) appear only once counted.
 		return [
 			'scanned'             => 0,
 			self::STATE_CHANGE    => 0,

@@ -96,9 +96,14 @@ class Operations_Controller extends \WP_REST_Controller {
 	 * Handle a product operation request.
 	 *
 	 * @param \WP_REST_Request $request
-	 * @return \WP_REST_Response
+	 * @return \WP_REST_Response|\WP_Error A refusal for an application password (#443).
 	 */
-	public function handle_operation( \WP_REST_Request $request ): \WP_REST_Response {
+	public function handle_operation( \WP_REST_Request $request ): \WP_REST_Response|\WP_Error {
+		$locked = Settings_Controller::screen_only_error();
+		if ( null !== $locked ) {
+			return $locked;
+		}
+
 		$operation   = $request->get_param( 'operation' );
 		$product_ids = $request->get_param( 'product_ids' );
 		$count       = (int) $request->get_param( 'count' );

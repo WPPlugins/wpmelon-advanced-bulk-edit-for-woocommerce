@@ -19,6 +19,7 @@ use WCABE_G2\Services\Page_Too_Large_Exception;
 use WCABE_G2\Services\Product_Service;
 use WCABE_G2\Services\Query_Failed_Exception;
 use WCABE_G2\Services\Query_Timeout_Exception;
+use WCABE_G2\Services\Review_Ask_Service;
 use WCABE_G2\Services\View_Service;
 
 defined( 'ABSPATH' ) || exit;
@@ -832,9 +833,14 @@ class Products_Controller extends \WP_REST_Controller {
 
 	/**
 	 * @param \WP_REST_Request $request
-	 * @return \WP_REST_Response
+	 * @return \WP_REST_Response|\WP_Error A refusal for an application password (#441).
 	 */
-	public function batch_update( $request ): \WP_REST_Response {
+	public function batch_update( $request ): \WP_REST_Response|\WP_Error {
+		$locked = Settings_Controller::screen_only_error();
+		if ( null !== $locked ) {
+			return $locked;
+		}
+
 		$products = $request->get_param( 'products' );
 
 		if ( ! is_array( $products ) || empty( $products ) ) {
@@ -873,6 +879,11 @@ class Products_Controller extends \WP_REST_Controller {
 			$products,
 			[ 'batch_id' => is_string( $batch_id ) ? $batch_id : null ]
 		);
+
+		// The review ask counts a save once, however many chunks share its batch_id (#447).
+		if ( in_array( true, array_column( $results, 'success' ), true ) ) {
+			( new Review_Ask_Service() )->count_save( is_string( $batch_id ) && '' !== $batch_id ? 'save:' . $batch_id : null, time() );
+		}
 
 		return rest_ensure_response( [ 'results' => $results ] );
 	}

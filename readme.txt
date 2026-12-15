@@ -4,7 +4,7 @@ Tags: bulk edit, product editor, product bulk edit, woocommerce products, invent
 Requires at least: 6.0
 Tested up to: 7.2
 Requires PHP: 8.0
-Stable tag: 1.7.0
+Stable tag: 1.8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -65,6 +65,18 @@ Catalog Health only reads your catalog. It never changes a product on its own.
 
 With Pro, Catalog Health adds **Feed readiness** checks for shopping feeds (missing GTIN, missing brand, long titles, small main images, variations with an "Any" attribute) with their own Feed readiness score, a check for images without alt text, a **weekly summary email** with your score and what changed, and **watched views** that count the products in your saved views.
 
+= Connect an AI assistant (beta) =
+
+Ask your own AI assistant, like Claude, about your products in plain words: "How many products in Garden have no image?" or "What do my summer products cost?". It looks them up in Bulk Edit and answers in seconds.
+
+* **What it can do in the free version:** find and count products with the same filters as the grid, tell you which fields it can read, and report your Catalog Health score and top problems. It only reads.
+* **How it connects:** turn it on under **Settings → AI agents**, install the free [MCP Adapter](https://wordpress.org/plugins/mcp-adapter/) plugin, then click **Connect Claude…**. It creates a separate password (an application password) for the WordPress user you pick and shows the two values to paste into Claude. Your site needs WordPress 6.9 or newer and HTTPS.
+* **Safe by default:** it's off until you turn it on, your assistant can only do what its user can do, and Settings shows what it did lately. While the plugin is active, the password Connect Claude creates works only for Bulk Edit's AI agent tools, never for the rest of your site, and it stops working while the setting is off. Deleting it (or the plugin) removes the sign-in altogether.
+
+With [Pro](https://wpmelon.com/bulk-edit/), your assistant can also change products: it shows you a preview of every change first, saves only what you approve, and every change can be undone in Operation History.
+
+Step-by-step guide: [Connect Claude to your store](https://wpmelon.com/docs/bulk-edit/how-to/connect-claude-to-woocommerce/).
+
 = Built on proper WooCommerce APIs =
 
 All edits go through WooCommerce's own CRUD layer — the same code paths the core admin uses. That means hooks fire correctly, caches are invalidated, and no database is touched directly except where documented and safe. Your other plugins (tax, shipping, reviews, SEO) continue to work normally.
@@ -84,6 +96,13 @@ The free version is genuinely useful on its own. Pro is for stores that need mor
 * WordPress 6.0+
 * WooCommerce 10.0+
 * PHP 8.0+
+* AI assistant connection (beta): WordPress 6.9+, HTTPS and the free MCP Adapter plugin
+
+== External services ==
+
+This plugin connects to one external service, and only when you ask it to.
+
+**WPMelon Support Desk (helpdesk.wpmelon.com).** The Bulk Edit screen has a "Send feedback" button (the megaphone). When you write a message and click Send, your site sends it to `https://helpdesk.wpmelon.com/api/plugin-feedback` so the developer can read it. It sends: your message, the email address in the form (optional, for a reply; you can clear it), the plugin's name, version and edition (free or Pro), and, only if you tick "Include technical details", the site address, the WordPress, WooCommerce and PHP versions, the site language, the active theme's name and version, whether it is a multisite, the names and versions of active plugins, the grid's visible column names and the names of the filters in use (never their values). You can see exactly what will be sent before you send it. Nothing is sent when you open the window, and no product, order or customer data is ever sent. The service is provided by WPMelon: [terms](https://wpmelon.com/terms/), [privacy policy](https://wpmelon.com/privacy-policy/).
 
 == Installation ==
 
@@ -125,6 +144,22 @@ Edits are staged as pending changes in the grid before you save, so you can undo
 
 No. Catalog Health only reads and counts. Every fix is a bulk edit: you see a preview of the changes and confirm them before anything is saved, and only the products that have the problem are changed.
 
+= Is my data sent anywhere when I connect an AI assistant? =
+
+The plugin itself sends nothing to us or anyone else for this. When you connect an assistant such as Claude, the assistant signs in to your site and reads the product details it needs to answer you, and what it reads goes to the AI company you use (Anthropic for Claude), under that company's terms. Nothing is shared until you turn the connection on and connect an assistant, and you can switch it off at any time.
+
+= Can the AI assistant change my products without asking? =
+
+Not in the free version: there it only reads. With Pro, it can change products, but it always shows you a preview first and changes nothing until you say yes. Every change is recorded in Operation History as "AI agent" and can be undone.
+
+= Do I need Pro to connect an AI assistant? =
+
+No. The connection and the read-only tools (finding and counting products, the fields it can read, Catalog Health) are free. Changing products through your assistant needs Pro.
+
+= I moved from the free version to Pro. Do I connect my AI assistant again? =
+
+Only if you delete the free plugin. Deleting it also removes the password Connect Claude made and switches AI agents off. If you delete the free plugin after installing Pro, turn the setting back on and connect again.
+
 = Is there a Pro version? =
 
 Yes. Pro adds paste from Excel/Google Sheets, Operation History to undo saved edits, regex find-and-replace, price rounding, custom and ACF meta field editing (ACF WYSIWYG included), custom product attributes, custom taxonomies, bulk variation creation, variation attribute editing, WPML support, Catalog Health feed readiness checks, a weekly Catalog Health email and watched views, fine-grained selection tools for the current grid page, and more. It's available at [wpmelon.com](https://wpmelon.com/bulk-edit/). The free version is a complete, standalone tool — Pro extends it, it doesn't gate it.
@@ -143,7 +178,7 @@ ACF field editing is a Pro feature. The free version edits WooCommerce core fiel
 
 = Does it talk to external servers? =
 
-No. The free version runs entirely inside your WordPress site. It does not send data to any third-party server.
+Only when you send feedback. The plugin runs inside your WordPress site and sends nothing on its own. The one exception is the "Send feedback" window: when you click Send, your message (and the technical details, if you tick them) goes to WPMelon's support desk. See "External services" above. If you connect an AI assistant (beta, off by default), the assistant connects to your site and reads what it needs; the plugin itself calls no outside server for that.
 
 = What happens if I deactivate the plugin? =
 
@@ -160,6 +195,13 @@ Nothing. No data is lost, no cleanup is needed. The plugin only reads and writes
 7. Catalog Health — a catalog score, each check with its count, Show products and Fix in bulk.
 
 == Changelog ==
+
+= 1.8.0 =
+* New (Beta): connect your own AI assistant, like Claude, to Bulk Edit and ask in plain words to find products, count them or check your catalog's health. Changing products this way needs Pro. Turn it on under Settings → AI agents, install the free MCP Adapter plugin, and click "Connect Claude…": it creates a separate password for the user you pick (a search box helps when you have more than 50) and shows the two values to paste into Claude. Settings also lists what your assistant did lately. It needs WordPress 6.9 or newer and HTTPS. It's off until you turn it on, your assistant can only do what its user can do, and nothing is sent to us. While Bulk Edit is active, the password works only for its AI agent tools, never for the rest of your site, and it stops working when you turn AI agents off. Deleting the plugin removes it.
+* After your third saved bulk edit, the plugin asks once whether you'd leave a review on WordPress.org. You can leave one, be reminded in two weeks, or turn the question off for good, and a link takes you to us if something isn't working.
+* New "Send feedback" button (the megaphone, next to Help): write a message, optionally add your email for a reply and the technical details of your setup, see exactly what will be sent, and send it straight to the developer. The review notice's "Tell us" link opens the same window.
+* When a new regular price is not above a product's sale price, WooCommerce removes the sale price on save. Bulk Edit now tells you: the "All matching products" preview says how many products will lose their sale price before you save (in Pro, Paste from Excel and the AI assistant's preview too), and a notice after a save in the grid gives the count. In Pro, Operation History also records the removed sale price, so Undo brings back the regular and the sale price together.
+* An application password (the kind other apps use to sign in to your site) can no longer change products the way the Bulk Edit screen does: saving edits, running bulk edits, or creating, duplicating, trashing and deleting products. In Pro that includes creating variations and restoring from Operation History. Working on the Bulk Edit screen itself is unchanged.
 
 = 1.7.0 =
 * Added Tax Status and Tax Class columns. Change them in the grid, in Bulk Edit (including All matching products), sort the whole catalogue by them, and export them to CSV. Variations can be set to their own tax class, Standard, or Same as parent, as in WooCommerce's product editor.
@@ -301,17 +343,13 @@ Nothing. No data is lost, no cleanup is needed. The plugin only reads and writes
 * Fixed toggling "Include Variations" reverting the grid's column layout (hidden columns, widths, pinning) to an older state and incorrectly marking the loaded view as "Modified". Also fixed Settings → "Reset layout" not restoring the default column visibility (previously hidden columns could stay hidden after a reset).
 * Fixed CSV exports failing on large product sets with many columns selected. The file is now built page by page and caches are released as it goes, so the export uses far less server memory. When an export does fail, the error now names the cause and status (for example "Export failed (500): …") instead of a generic "Export failed".
 
-= 1.0.1 =
-* Added a Bulk Edit shortcut to the WordPress admin bar for quick access to the editor from anywhere in wp-admin. It can be turned off per user from the Settings menu and is on by default.
-* Fixed tall popovers overflowing past the bottom of the screen on short browser windows; they now fit within the visible area and scroll internally.
-* Fixed the bulk edit page not scrolling on short browser windows, which left the toolbar, pagination, and lower admin menu items clipped and unreachable.
-* Fixed form fields rendering with light backgrounds in dark mode inside popover panels (filters, Selection Manager, dropdowns), and dark-mode styling for date and time inputs — native calendar/clock icons and picker popups now follow the dark theme too.
-* Fixed the horizontal scrollbar floating in the middle of the grid instead of staying at the bottom after collapsing or expanding the Filters or Bulk Edit panel.
-
-= 1.0.0 =
-* Initial release.
+= Older versions =
+See the [changelog on wpmelon.com](https://wpmelon.com/bulk-edit/changelog/) (it also lists the Pro changes).
 
 == Upgrade Notice ==
+
+= 1.8.0 =
+Connect an AI assistant like Claude and ask about your products in plain words (beta, off by default), a warning when WooCommerce will remove sale prices, a Send feedback button, and tighter limits on what application passwords can change.
 
 = 1.7.0 =
 Tax status and tax class columns and filters, custom stock statuses, a Grid Height option, faster sorting on MariaDB, and large pages that load instead of failing.

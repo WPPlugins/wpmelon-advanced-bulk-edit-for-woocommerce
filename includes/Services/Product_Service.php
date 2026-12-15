@@ -2907,6 +2907,8 @@ class Product_Service {
 					}
 
 					$warnings = [];
+					// #453: WooCommerce may empty the sale price on save; reported from the saved object.
+					$sale_before = (string) $product->get_sale_price( 'edit' );
 
 					foreach ( $changes as $field => $value ) {
 						if ( ! in_array( $field, $allowed_fields, true ) ) {
@@ -2987,6 +2989,12 @@ class Product_Service {
 						'success' => true,
 						'data'    => null, // Filled in phase 2 below.
 					];
+
+					// WooCommerce emptied a sale price nobody sent (#453): the new regular price
+					// is not above it. The client announces it; History recorded the old value.
+					if ( '' !== $sale_before && array_key_exists( 'regular_price', $changes ) && ! array_key_exists( 'sale_price', $changes ) && '' === (string) $product->get_sale_price( 'edit' ) ) {
+						$result['sale_price_removed'] = true;
+					}
 
 					if ( ! empty( $warnings ) ) {
 						$result['warnings'] = $warnings;
@@ -3243,6 +3251,38 @@ class Product_Service {
 		} catch ( \Throwable $ignored ) { // phpcs:ignore Generic.CodeAnalysis.EmptyStatement.DetectedCatch
 			// Logging is best-effort — a throwing custom logger must not break the response.
 		}
+	}
+
+	/**
+	 * Whether WooCommerce will clear this product's sale price when these changes
+	 * are saved (#453): its data store empties the sale price when the regular
+	 * price changes and the sale price is not below it
+	 * (WC_Product_Data_Store_CPT::handle_updated_props(), for every type whose price
+	 * is not synced). Mirrors that rule exactly, for the previews that announce it;
+	 * the save itself reports what happened (`sale_price_removed`). A sale price
+	 * sent with the change is the user's own and is not counted.
+	 *
+	 * @param \WC_Product $product The product before the save.
+	 * @param array       $changes The changes to save.
+	 */
+	public static function woocommerce_drops_sale_price( \WC_Product $product, array $changes ): bool {
+		if ( ! array_key_exists( 'regular_price', $changes ) || array_key_exists( 'sale_price', $changes ) ) {
+			return false;
+		}
+		if ( $product->is_type( [ 'variable', 'grouped' ] ) ) {
+			return false;
+		}
+		$sale = (string) $product->get_sale_price( 'edit' );
+		if ( '' === $sale ) {
+			return false;
+		}
+		// What apply_field_change() sets, and WooCommerce records a change only when it differs.
+		$regular = (string) wc_format_decimal( (string) $changes['regular_price'] );
+		if ( $regular === (string) $product->get_regular_price( 'edit' ) ) {
+			return false;
+		}
+		// WooCommerce's own comparison, numeric strings and all ('80' >= '' too).
+		return $sale >= $regular;
 	}
 
 	/**
